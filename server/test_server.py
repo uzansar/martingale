@@ -1,0 +1,161 @@
+"""Integration tests for the Martingale Exchange Phase 2 FastAPI WebSocket gateway."""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from server.main import create_app  # noqa: E402
+
+
+def _make_client(tmp_path: Path, name: str = "wal.jrn") -> TestClient:
+    app = create_app(wal_path=tmp_path / name, tick_ms=0, seed=2026, depth=10)
+    return TestClient(app)
+
+
+def test_health_and_initial_state(tmp_path: Path) -> None:
+    with _make_client(tmp_path) as client:
+        health = client.get("/api/health")
+        assert health.status_code == 200
+        body = health.json()
+        assert body["status"] == "ok"
+        assert body["engine_running"] is True
+        assert body["regime"] == "calm"
+
+        state = client.get("/api/state")
+        assert state.status_code == 200
+        s = state.json()
+        assert s["book_snapshot"]["type"] == "book_snapshot"
+        assert s["stats"]["type"] == "stats"
+        assert s["portfolio"]["cash"] == 100_000.0
+        assert s["portfolio"]["position"] == 0
+        assert s["portfolio"]["open_orders"] == []
+
+
+def test_rest_validation_and_order_fill_cancel_lifecycle(tmp_path: Path) -> None:
+    with _make_client(tmp_path) as client:
+        # Pydantic validation rejects LIMIT without positive price and qty <= 0
+        bad_limit = client.post(
+            "/api/order",
+            json={"side": "BUY", "order_type": "LIMIT", "qty": 10},
+        )
+        assert bad_limit.status_code == 422
+
+        bad_qty = client.post(
+            "/api/order",
+            json={"side": "BUY", "order_type": "MARKET", "qty": 0},
+        )
+        assert bad_qty.status_code == 422
+
+        # Submit a resting BUY limit order at 10000 ($100.00) for 40 shares
+        rest_resp = client.post(
+            "/api/order",
+            json={
+                "side": "BUY",
+                "order_type": "LIMIT",
+                "price": 10000,
+                "qty": 40,
+                "client_order_id": "rest-1",
+            },
+        )
+        assert rest_resp.status_code == 200
+        rest_data = rest_resp.json()
+        assert rest_data["accepted"] is True
+        oid_1 = rest_data["ack"]["order_id"]
+        assert len(rest_data["portfolio"]["open_orders"]) == 1
+
+        # Cross 25 shares via a SELL market order -> fills against oid_1
+        cross_resp = client.post(
+            "/api/order",
+            json={
+                "side": "SELL",
+                "order_type": "MARKET",
+                "qty": 25,
+                "client_order_id": "cross-1",
+            },
+        )
+        assert cross_resp.status_code == 200
+        assert cross_resp.json()["accepted"] is True
+
+        # Remaining 15 shares on oid_1 can be cancelled cleanly
+        cancel_resp = client.post("/api/cancel", json={"order_id": oid_1})
+        assert cancel_resp.status_code == 200
+        cancel_data = cancel_resp.json()
+        assert cancel_data["accepted"] is True
+        assert cancel_data["ack"]["status"] == "Cancelled"
+        assert cancel_data["portfolio"]["open_orders"] == []
+
+
+def test_regime_switching(tmp_path: Path) -> None:
+    with _make_client(tmp_path) as client:
+        for regime in ("flash_crash", "whale_order", "liquidity_drought", "calm"):
+            resp = client.post("/api/regime", json={"regime": regime})
+            assert resp.status_code == 200
+            assert resp.json()["ok"] is True
+            assert resp.json()["regime"] == regime
+
+        bad_regime = client.post("/api/regime", json={"regime": "unknown"})
+        assert bad_regime.status_code == 422
+
+
+def test_websocket_market_stream(tmp_path: Path) -> None:
+    with _make_client(tmp_path) as client:
+        with client.websocket_connect("/ws/market") as ws:
+            msg_snap = ws.receive_json()
+            msg_stats = ws.receive_json()
+            msg_port = ws.receive_json()
+            assert msg_snap["type"] == "book_snapshot"
+            assert msg_stats["type"] == "stats"
+            assert msg_port["type"] == "portfolio"
+            assert msg_port["portfolio"]["cash"] == 100_000.0
+
+            # Submit an order and verify live event reaches the WebSocket stream
+            resp = client.post(
+                "/api/order",
+                json={"side": "BUY", "order_type": "LIMIT", "price": 9990, "qty": 15},
+            )
+            assert resp.status_code == 200
+
+            seen_types = set()
+            for _ in range(3):
+                evt = ws.receive_json()
+                seen_types.add(evt["type"])
+                if "book_snapshot" in seen_types:
+                    break
+            assert "book_snapshot" in seen_types
+
+
+def test_crash_replay_parity(tmp_path: Path) -> None:
+    with _make_client(tmp_path, name="crash_wal.jrn") as client:
+        r1 = client.post(
+            "/api/order",
+            json={"side": "BUY", "order_type": "LIMIT", "price": 9995, "qty": 35},
+        )
+        assert r1.status_code == 200
+        r2 = client.post(
+            "/api/order",
+            json={"side": "SELL", "order_type": "LIMIT", "price": 10005, "qty": 50},
+        )
+        assert r2.status_code == 200
+
+        pre_state = client.get("/api/state").json()["book_snapshot"]
+
+        replay = client.post("/api/crash-replay")
+        assert replay.status_code == 200
+        proof = replay.json()
+        assert proof["ok"] is True
+        assert proof["recovered_from_wal"] is True
+        assert proof["parity"] is True
+        assert proof["wal_commands_replayed"] >= 2
+        assert proof["post_recovery_sequence"] == pre_state["sequence"]
+
+        post_state = client.get("/api/state").json()["book_snapshot"]
+        assert post_state["bids"] == pre_state["bids"]
+        assert post_state["asks"] == pre_state["asks"]

@@ -1,0 +1,283 @@
+"""Async subprocess bridge managing the persistent C++20 martingale_server daemon."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import tempfile
+from collections import deque
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any
+
+from server.portfolio import PortfolioManager
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_SERVER_BIN = PROJECT_ROOT / "build" / "gcc-release" / "martingale_server"
+
+
+def _to_wsl_path(path: Path) -> str:
+    resolved = path.resolve()
+    drive = resolved.drive.rstrip(":").lower()
+    if drive:
+        tail = resolved.as_posix().split(":", 1)[1].lstrip("/")
+        return f"/mnt/{drive}/{tail}"
+    return resolved.as_posix()
+
+
+def resolve_server_command(
+    wal_path: Path,
+    tick_ms: int = 100,
+    seed: int = 2026,
+    depth: int = 10,
+) -> list[str]:
+    """Resolves the command vector to launch martingale_server across Linux, Docker, and Windows/WSL2."""
+    env_bin = os.environ.get("MARTINGALE_SERVER_BIN", "").strip()
+    args = [
+        "--tick-ms",
+        str(tick_ms),
+        "--wal-path",
+        _to_wsl_path(wal_path) if os.name == "nt" else str(wal_path),
+        "--seed",
+        str(seed),
+        "--depth",
+        str(depth),
+    ]
+
+    if env_bin:
+        if os.name == "nt" and env_bin.startswith("/mnt/"):
+            return ["wsl", "-e", env_bin, *args]
+        return [env_bin, *args]
+
+    if os.name == "nt":
+        return ["wsl", "-e", _to_wsl_path(DEFAULT_SERVER_BIN), *args]
+
+    return [str(DEFAULT_SERVER_BIN), *args]
+
+
+class ExchangeBridge:
+    """Owns the martingale_server child process, NDJSON I/O, and WebSocket fan-out."""
+
+    def __init__(
+        self,
+        wal_path: Path | None = None,
+        tick_ms: int = 100,
+        seed: int = 2026,
+        depth: int = 10,
+    ) -> None:
+        default_wal = Path(tempfile.gettempdir()) / "martingale_exchange_wal.jrn"
+        self.wal_path = Path(wal_path) if wal_path is not None else default_wal
+        self.tick_ms = tick_ms
+        self.seed = seed
+        self.depth = depth
+        self.portfolio = PortfolioManager()
+
+        self._proc: asyncio.subprocess.Process | None = None
+        self._reader_task: asyncio.Task[None] | None = None
+        self._cmd_lock = asyncio.Lock()
+        self._lifecycle_lock = asyncio.Lock()
+        self._startup_ready = asyncio.Event()
+        self._pending_future: asyncio.Future[dict[str, Any]] | None = None
+        self._pending_types: set[str] = set()
+        self._subscribers: set[asyncio.Queue[dict[str, Any]]] = set()
+
+        self.latest_snapshot: dict[str, Any] | None = None
+        self.latest_stats: dict[str, Any] | None = None
+        self.recent_trades: deque[dict[str, Any]] = deque(maxlen=100)
+
+    @property
+    def is_running(self) -> bool:
+        return self._proc is not None and self._proc.returncode is None
+
+    def current_mid_ticks(self) -> int | None:
+        if self.latest_snapshot is None:
+            return None
+        mid = self.latest_snapshot.get("mid")
+        return int(mid) if mid is not None else None
+
+    async def start(self) -> None:
+        self._startup_ready.clear()
+        self.latest_snapshot = None
+        self.latest_stats = None
+
+        cmd = resolve_server_command(
+            wal_path=self.wal_path,
+            tick_ms=self.tick_ms,
+            seed=self.seed,
+            depth=self.depth,
+        )
+        self._proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        self._reader_task = asyncio.create_task(self._read_loop())
+        await asyncio.wait_for(self._startup_ready.wait(), timeout=10.0)
+
+    async def stop(self) -> None:
+        if self._proc is not None and self._proc.returncode is None:
+            if self._proc.stdin is not None:
+                try:
+                    self._proc.stdin.close()
+                except Exception:
+                    pass
+            try:
+                self._proc.terminate()
+                await asyncio.wait_for(self._proc.wait(), timeout=3.0)
+            except (ProcessLookupError, asyncio.TimeoutError):
+                try:
+                    self._proc.kill()
+                    await self._proc.wait()
+                except ProcessLookupError:
+                    pass
+
+        if self._reader_task is not None and not self._reader_task.done():
+            self._reader_task.cancel()
+            try:
+                await self._reader_task
+            except asyncio.CancelledError:
+                pass
+        self._reader_task = None
+        self._proc = None
+
+    async def send_command(
+        self,
+        payload: dict[str, Any],
+        wait_for: tuple[str, ...] = ("ack", "reject"),
+    ) -> dict[str, Any]:
+        if not self.is_running or self._proc is None or self._proc.stdin is None:
+            raise RuntimeError("Exchange engine daemon is not running")
+
+        line = json.dumps(payload, separators=(",", ":")) + "\n"
+        async with self._cmd_lock:
+            loop = asyncio.get_running_loop()
+            fut: asyncio.Future[dict[str, Any]] = loop.create_future()
+            self._pending_future = fut
+            self._pending_types = set(wait_for)
+            try:
+                self._proc.stdin.write(line.encode("utf-8"))
+                await self._proc.stdin.drain()
+                return await asyncio.wait_for(fut, timeout=10.0)
+            finally:
+                self._pending_future = None
+                self._pending_types = set()
+
+    async def crash_and_replay(self) -> dict[str, Any]:
+        async with self._lifecycle_lock:
+            pre_snap = await self.send_command({"cmd": "snapshot"}, wait_for=("book_snapshot",))
+            pre_bids = pre_snap.get("bids", [])
+            pre_asks = pre_snap.get("asks", [])
+            pre_seq = pre_snap.get("sequence")
+
+            if self._proc is not None and self._proc.returncode is None:
+                try:
+                    self._proc.kill()
+                except ProcessLookupError:
+                    pass
+                await self._proc.wait()
+
+            if self._reader_task is not None and not self._reader_task.done():
+                self._reader_task.cancel()
+                try:
+                    await self._reader_task
+                except asyncio.CancelledError:
+                    pass
+            self._reader_task = None
+            self._proc = None
+
+            await self.start()
+
+            post_snap = self.latest_snapshot or {}
+            post_stats = self.latest_stats or {}
+            parity = (
+                pre_bids == post_snap.get("bids", [])
+                and pre_asks == post_snap.get("asks", [])
+                and pre_seq == post_snap.get("sequence")
+            )
+            recovered = bool(post_stats.get("recovered_from_wal", False))
+            result = {
+                "ok": recovered and parity,
+                "recovered_from_wal": recovered,
+                "wal_commands_replayed": int(post_stats.get("wal_commands_replayed", 0)),
+                "parity": parity,
+                "pre_crash_sequence": pre_seq,
+                "post_recovery_sequence": post_snap.get("sequence"),
+            }
+            self._broadcast({"type": "crash_replay", **result})
+            return result
+
+    @asynccontextmanager
+    async def subscribe(self) -> AsyncIterator[asyncio.Queue[dict[str, Any]]]:
+        queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=256)
+        self._subscribers.add(queue)
+        try:
+            yield queue
+        finally:
+            self._subscribers.discard(queue)
+
+    def _broadcast(self, event: dict[str, Any]) -> None:
+        for queue in list(self._subscribers):
+            if queue.full():
+                try:
+                    queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    pass
+            try:
+                queue.put_nowait(event)
+            except asyncio.QueueFull:
+                pass
+
+    async def _read_loop(self) -> None:
+        assert self._proc is not None and self._proc.stdout is not None
+        try:
+            while True:
+                raw = await self._proc.stdout.readline()
+                if not raw:
+                    break
+                text = raw.decode("utf-8", errors="replace").strip()
+                if not text:
+                    continue
+                try:
+                    event = json.loads(text)
+                except json.JSONDecodeError:
+                    continue
+
+                msg_type = str(event.get("type", ""))
+                if msg_type == "ack":
+                    self.portfolio.on_order_ack(event)
+                elif msg_type == "book_snapshot":
+                    self.latest_snapshot = event
+                elif msg_type == "stats":
+                    self.latest_stats = event
+                elif msg_type == "trade":
+                    self.recent_trades.append(event)
+                elif msg_type == "user_fill":
+                    sid = self.portfolio.on_user_fill(event)
+                    self._broadcast(
+                        {
+                            "type": "portfolio",
+                            "session_id": sid,
+                            "portfolio": self.portfolio.snapshot(sid, self.current_mid_ticks()),
+                        }
+                    )
+
+                if (
+                    self._pending_future is not None
+                    and not self._pending_future.done()
+                    and msg_type in self._pending_types
+                ):
+                    self._pending_future.set_result(event)
+
+                if (
+                    not self._startup_ready.is_set()
+                    and self.latest_snapshot is not None
+                    and self.latest_stats is not None
+                ):
+                    self._startup_ready.set()
+
+                self._broadcast(event)
+        except asyncio.CancelledError:
+            raise
