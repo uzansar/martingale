@@ -7,7 +7,7 @@
 [![Platform: Linux](https://img.shields.io/badge/Platform-Linux-orange.svg)](https://www.kernel.org/)
 [![Live Demo](https://img.shields.io/badge/Live%20Demo-Render-46E3B7.svg)](https://martingale-exchange.onrender.com/)
 
-> **Live App:** **[https://martingale-exchange.onrender.com/](https://martingale-exchange.onrender.com/)** · **6 / 6 Milestones Completed** (`#1`–`#24` closed) · **`64 / 64` GoogleTest suites** passing under GCC 15 (`-O3`) and Clang 21 (`Debug + ASan/UBSan`) · **`5 / 5` `pytest` checks** passing · Zero-warning **Doxygen 1.15** docs · Explore the **[Project Wiki](https://github.com/uzansar/martingale/wiki)**.
+> **Live App:** **[https://martingale-exchange.onrender.com/](https://martingale-exchange.onrender.com/)** · **6 / 6 Milestones Completed** (`#1`–`#24` closed) · **`71 / 71` GoogleTest suites** passing under GCC 15 (`-O3`) and Clang 21 (`Debug + ASan/UBSan`) · **`10 / 10` `pytest` checks** passing · Zero-warning **Doxygen 1.15** docs · Explore the **[Project Wiki](https://github.com/uzansar/martingale/wiki)**.
 
 ---
 
@@ -49,6 +49,7 @@ flowchart LR
 | **Market Data Publisher** | Publishes order lifecycle events, trade prints, L1 BBO updates (`BboQuote`), and configurable-depth L2 snapshots off the critical path. |
 | **Performance Framework** | Tracks throughput (`ops/sec`) and tail latencies (`Mean`, `P50`, `P90`, `P95`, `P99`, `P99.9`, `Max`) alongside Google Benchmark JSON exports. |
 | **Market Simulator & Quant Research** | Runs deterministic `std::mt19937_64` simulations (`MarketMaker`, `Random`, `Momentum`, `Institutional` agents), computes microstructure metrics, and feeds the 6-panel `Polars` + `Plotly` dashboard. |
+| **Live Paper-Trading Terminal** | Persistent `martingale_server` daemon (`FastMatchingEngine` + `FastOrderGateway` + `MTGLJRN1` WAL) bridged by `server/main.py` (FastAPI + `/ws/market`) to the dark terminal UI (`web/index.html`) with `$100,000` paper accounts, 1-click market regimes (`Calm`, `Flash Crash`, `Whale Order`, `Liquidity Drought`), and `Simulate Crash & Replay`. |
 
 ---
 

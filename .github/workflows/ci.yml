@@ -72,3 +72,45 @@ jobs:
           ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
           UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
         run: ctest --test-dir build --output-on-failure -V
+
+  python-and-docker:
+    name: Python Pytest + Docker Build
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Ninja build system
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ninja-build
+
+      - name: Build C++20 Binaries & Export Datasets
+        run: |
+          cmake -B build/gcc-release -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DMARTINGALE_BUILD_TESTS=OFF \
+            -DMARTINGALE_BUILD_BENCHMARKS=ON \
+            -DMARTINGALE_WARNINGS_AS_ERRORS=ON
+          cmake --build build/gcc-release --target martingale_server martingale_experiments martingale_benchmarks
+          mkdir -p data/processed
+          ./build/gcc-release/martingale_experiments --export-dir data/processed
+          ./build/gcc-release/benchmarks/martingale_benchmarks \
+            --benchmark_min_time=0.1s \
+            --benchmark_out=data/processed/benchmarks.json \
+            --benchmark_out_format=json
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python dependencies
+        run: pip install -r python/requirements.txt
+
+      - name: Run Pytest Suite
+        run: pytest server/test_server.py python/test_dashboard.py -v
+
+      - name: Build Docker Image
+        run: docker build -t martingale-exchange:ci .
