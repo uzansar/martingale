@@ -81,6 +81,7 @@ Full report: [`docs/microstructure_experiments.md`](docs/microstructure_experime
 ## Documentation & Architecture Decision Records
 
 - [`docs/README.md`](docs/README.md) — Documentation hub and report index
+- `AGENTS.md` — Concise repository map, architectural invariants, commands, and context for AI agents
 - [ADR-001: Fixed-Point Arithmetic](docs/ADR-001-fixed-point-arithmetic.md)
 - [ADR-002: STL Baseline Order Book](docs/ADR-002-stl-baseline-order-book.md)
 - [ADR-003: Single-Threaded Deterministic Matching](docs/ADR-003-single-threaded-deterministic-matching.md)
@@ -110,6 +111,7 @@ martingale-exchange/
 ├── tests/                # GoogleTest suite (64 tests across unit, replay, sim & stress)
 ├── benchmarks/           # Google Benchmark suites (STL baseline vs. FastMatchingEngine)
 ├── python/               # Polars pipeline (data_pipeline.py), Plotly dashboard, Streamlit app (app.py) & pytest
+├── .streamlit/           # Streamlit dark terminal theme config (config.toml)
 ├── docs/                 # ADR-001..006, benchmark reports & microstructure findings
 ├── Dockerfile            # Multi-stage C++20 builder + Python 3.12 Streamlit runtime container
 ├── render.yaml           # Render cloud blueprint for one-click Docker web deployment
