@@ -1,9 +1,12 @@
 #include <gtest/gtest.h>
+#include <martingale/core/trade.hpp>
 #include <martingale/engine/matching_engine.hpp>
 #include <martingale/gateway/order_gateway.hpp>
 
 #include <optional>
 #include <stdexcept>
+#include <type_traits>
+#include <vector>
 
 namespace martingale::tests {
 
@@ -207,6 +210,141 @@ TEST(GatewayAndMultiInstrumentTest, GatewayValidatesCancellationRequests) {
     ASSERT_TRUE(ok.cancelled_order.has_value());
     EXPECT_EQ(ok.cancelled_order->status, OrderStatus::Cancelled);
     EXPECT_TRUE(engine.book(1U).empty());
+}
+
+TEST(GatewayAndMultiInstrumentTest, TemplatizedGatewayWorksWithFastMatchingEngineAndDeduction) {
+    FastMatchingEngine engine(1U);
+    ASSERT_TRUE(engine.register_instrument(2U));
+
+    OrderGateway gateway(engine);
+    static_assert(std::is_same_v<decltype(gateway), FastOrderGateway>);
+
+    FastOrderGateway explicit_gw(engine);
+    EXPECT_EQ(explicit_gw.accepted_order_count(), 0U);
+
+    const auto res1 =
+        gateway.validate_and_submit(Order(1U, 1U, Side::Sell, OrderType::Limit, 10050, 100U, 10U));
+    EXPECT_TRUE(res1.accepted);
+    EXPECT_EQ(res1.reject_reason, RejectReason::None);
+    EXPECT_EQ(res1.engine_result.final_order.status, OrderStatus::New);
+
+    const auto res2 = gateway.validate_and_submit(
+        Order(2U, 1U, Side::Buy, OrderType::Market, kMarketOrderPrice, 40U, 20U));
+    EXPECT_TRUE(res2.accepted);
+    ASSERT_EQ(res2.engine_result.trades.size(), 1U);
+    EXPECT_EQ(res2.engine_result.trades[0].price, 10050);
+    EXPECT_EQ(res2.engine_result.trades[0].quantity, 40U);
+
+    const auto res3 =
+        gateway.validate_and_submit(Order(3U, 2U, Side::Buy, OrderType::Limit, 5000, 25U, 30U));
+    EXPECT_TRUE(res3.accepted);
+
+    const SequenceNumber seq_before_reject = engine.next_sequence_number();
+    const auto bad_price =
+        gateway.validate_and_submit(Order(4U, 1U, Side::Buy, OrderType::Limit, 0, 10U, 40U));
+    EXPECT_FALSE(bad_price.accepted);
+    EXPECT_EQ(bad_price.reject_reason, RejectReason::InvalidPrice);
+    EXPECT_EQ(engine.next_sequence_number(), seq_before_reject);
+
+    const auto mismatch = gateway.validate_and_cancel(1U, 3U);
+    EXPECT_FALSE(mismatch.accepted);
+    EXPECT_EQ(mismatch.reject_reason, RejectReason::InstrumentMismatch);
+
+    const auto not_found = gateway.validate_and_cancel(2U, 999U);
+    EXPECT_FALSE(not_found.accepted);
+    EXPECT_EQ(not_found.reject_reason, RejectReason::OrderNotFound);
+
+    const auto cancelled = gateway.validate_and_cancel(2U, 3U);
+    EXPECT_TRUE(cancelled.accepted);
+    ASSERT_TRUE(cancelled.cancelled_order.has_value());
+    EXPECT_EQ(cancelled.cancelled_order->status, OrderStatus::Cancelled);
+    EXPECT_TRUE(engine.book(2U).empty());
+
+    EXPECT_EQ(gateway.accepted_order_count(), 3U);
+    EXPECT_EQ(gateway.rejected_order_count(), 1U);
+}
+
+TEST(GatewayAndMultiInstrumentTest, GatewayBufferReusingSubmitPreservesParityAndClearsOnReject) {
+    static_assert(std::is_trivially_copyable_v<GatewayExecutionResult>);
+
+    MatchingEngine stl_engine(1U);
+    OrderGateway stl_gateway(stl_engine);
+    FastMatchingEngine fast_engine(1U);
+    FastOrderGateway fast_gateway(fast_engine);
+
+    std::vector<Trade> trade_buf;
+    trade_buf.reserve(16U);
+    const Trade* const initial_data = trade_buf.data();
+    const std::size_t initial_cap = trade_buf.capacity();
+
+    const Order s1(1U, 1U, Side::Sell, OrderType::Limit, 10050, 50U, 10U);
+    const Order s2(2U, 1U, Side::Sell, OrderType::Limit, 10060, 50U, 20U);
+
+    const auto stl_r1 = stl_gateway.validate_and_submit(s1);
+    const auto fast_r1 = fast_gateway.validate_and_submit(s1, trade_buf);
+    EXPECT_EQ(fast_r1.accepted, stl_r1.accepted);
+    EXPECT_EQ(fast_r1.reject_reason, stl_r1.reject_reason);
+    EXPECT_EQ(fast_r1.engine_result.final_order, stl_r1.engine_result.final_order);
+    EXPECT_EQ(fast_r1.engine_result.sequence_number, stl_r1.engine_result.sequence_number);
+    EXPECT_EQ(fast_r1.engine_result.trade_count, 0U);
+    EXPECT_TRUE(trade_buf.empty());
+    EXPECT_EQ(trade_buf.data(), initial_data);
+    EXPECT_EQ(trade_buf.capacity(), initial_cap);
+
+    const auto stl_r2 = stl_gateway.validate_and_submit(s2);
+    const auto fast_r2 = fast_gateway.validate_and_submit(s2, trade_buf);
+    EXPECT_EQ(fast_r2.engine_result.final_order, stl_r2.engine_result.final_order);
+    EXPECT_EQ(fast_r2.engine_result.sequence_number, stl_r2.engine_result.sequence_number);
+    EXPECT_TRUE(trade_buf.empty());
+
+    const Order cross(3U, 1U, Side::Buy, OrderType::Limit, 10060, 75U, 30U);
+    const auto stl_cross = stl_gateway.validate_and_submit(cross);
+    const auto fast_cross = fast_gateway.validate_and_submit(cross, trade_buf);
+    EXPECT_TRUE(fast_cross.accepted);
+    EXPECT_EQ(fast_cross.reject_reason, RejectReason::None);
+    EXPECT_EQ(fast_cross.engine_result.final_order, stl_cross.engine_result.final_order);
+    EXPECT_EQ(fast_cross.engine_result.sequence_number, stl_cross.engine_result.sequence_number);
+    ASSERT_EQ(fast_cross.engine_result.trade_count, stl_cross.engine_result.trades.size());
+    EXPECT_EQ(trade_buf, stl_cross.engine_result.trades);
+    EXPECT_EQ(trade_buf.data(), initial_data);
+    EXPECT_EQ(trade_buf.capacity(), initial_cap);
+
+    // InvalidPrice rejection with non-empty trade_buf clears stale trades and keeps sequence fixed.
+    const SequenceNumber seq_before_bad_price = fast_engine.next_sequence_number();
+    const auto rej_price = fast_gateway.validate_and_submit(
+        Order(4U, 1U, Side::Buy, OrderType::Limit, 0, 10U, 40U), trade_buf);
+    EXPECT_FALSE(rej_price.accepted);
+    EXPECT_EQ(rej_price.reject_reason, RejectReason::InvalidPrice);
+    EXPECT_EQ(rej_price.engine_result.final_order.status, OrderStatus::Rejected);
+    EXPECT_EQ(rej_price.engine_result.sequence_number, 0U);
+    EXPECT_EQ(rej_price.engine_result.trade_count, 0U);
+    EXPECT_TRUE(trade_buf.empty());
+    EXPECT_EQ(fast_engine.next_sequence_number(), seq_before_bad_price);
+    EXPECT_EQ(trade_buf.data(), initial_data);
+    EXPECT_EQ(trade_buf.capacity(), initial_cap);
+
+    // Re-populate trade_buf, then verify DuplicateOrderId rejection clears stale trades too.
+    const auto rest_s3 = fast_gateway.validate_and_submit(
+        Order(5U, 1U, Side::Sell, OrderType::Limit, 10070, 30U, 50U), trade_buf);
+    ASSERT_TRUE(rest_s3.accepted);
+    const auto fill_s2 = fast_gateway.validate_and_submit(
+        Order(6U, 1U, Side::Buy, OrderType::Limit, 10060, 25U, 60U), trade_buf);
+    ASSERT_TRUE(fill_s2.accepted);
+    ASSERT_EQ(fill_s2.engine_result.trade_count, 1U);
+    ASSERT_EQ(trade_buf.size(), 1U);
+
+    const SequenceNumber seq_before_dup = fast_engine.next_sequence_number();
+    const auto rej_dup = fast_gateway.validate_and_submit(
+        Order(5U, 1U, Side::Buy, OrderType::Limit, 10000, 10U, 70U), trade_buf);
+    EXPECT_FALSE(rej_dup.accepted);
+    EXPECT_EQ(rej_dup.reject_reason, RejectReason::DuplicateOrderId);
+    EXPECT_EQ(rej_dup.engine_result.final_order.status, OrderStatus::Rejected);
+    EXPECT_EQ(rej_dup.engine_result.sequence_number, 0U);
+    EXPECT_EQ(rej_dup.engine_result.trade_count, 0U);
+    EXPECT_TRUE(trade_buf.empty());
+    EXPECT_EQ(fast_engine.next_sequence_number(), seq_before_dup);
+    EXPECT_EQ(trade_buf.data(), initial_data);
+    EXPECT_EQ(trade_buf.capacity(), initial_cap);
 }
 
 }  // namespace martingale::tests

@@ -1,13 +1,19 @@
 #ifndef MARTINGALE_GATEWAY_ORDER_GATEWAY_HPP
 #define MARTINGALE_GATEWAY_ORDER_GATEWAY_HPP
 
+#include <martingale/book/flat_order_book.hpp>
+#include <martingale/book/order_book.hpp>
 #include <martingale/core/order.hpp>
+#include <martingale/core/trade.hpp>
 #include <martingale/core/types.hpp>
 #include <martingale/engine/matching_engine.hpp>
 
 #include <cstdint>
 #include <optional>
 #include <string_view>
+#include <type_traits>
+#include <utility>
+#include <vector>
 
 namespace martingale {
 
@@ -62,6 +68,18 @@ struct GatewayOrderResult {
     OrderResult engine_result{};
 };
 
+/// Lightweight, heap-free result returned by the buffer-reusing overload of
+/// OrderGateway::validate_and_submit().
+struct GatewayExecutionResult {
+    bool accepted{false};
+    RejectReason reject_reason{RejectReason::None};
+    OrderExecutionResult engine_result{};
+
+    [[nodiscard]] constexpr bool operator==(const GatewayExecutionResult&) const noexcept = default;
+};
+
+static_assert(std::is_trivially_copyable_v<GatewayExecutionResult>);
+
 /// Result returned by OrderGateway::validate_and_cancel().
 struct GatewayCancelResult {
     bool accepted{false};
@@ -70,10 +88,14 @@ struct GatewayCancelResult {
 };
 
 /// Exchange ingress boundary layer validating order fields, instrument registration,
-/// and order identifiers before dispatching valid commands to MatchingEngine.
+/// and order identifiers before dispatching valid commands to BasicMatchingEngine.
+template <typename BookType = OrderBook>
 class OrderGateway {
 public:
-    explicit OrderGateway(MatchingEngine& engine) noexcept : engine_(engine) {}
+    using Book = BookType;
+    using EngineType = BasicMatchingEngine<BookType>;
+
+    explicit OrderGateway(BasicMatchingEngine<BookType>& engine) noexcept : engine_(engine) {}
 
     [[nodiscard]] std::uint64_t accepted_order_count() const noexcept {
         return accepted_order_count_;
@@ -83,18 +105,35 @@ public:
         return rejected_order_count_;
     }
 
-    /// Validates an incoming order and forwards valid commands to MatchingEngine.
+    /// Validates an incoming order and forwards valid commands to the matching engine,
+    /// writing resulting trades into the caller-owned buffer (cleared on entry).
     /// Rejected orders never mutate matching engine state or advance sequence numbers.
-    [[nodiscard]] GatewayOrderResult validate_and_submit(Order order) {
+    [[nodiscard]] GatewayExecutionResult validate_and_submit(
+        Order order, std::vector<Trade>& trades_out) {
+        trades_out.clear();
         const RejectReason reason = validate_order(order);
         if (reason != RejectReason::None) {
             ++rejected_order_count_;
             order.status = OrderStatus::Rejected;
-            return GatewayOrderResult{false, reason, OrderResult{order, {}, 0U}};
+            return GatewayExecutionResult{
+                false, reason, OrderExecutionResult{order, 0U, 0U}};
         }
 
         ++accepted_order_count_;
-        return GatewayOrderResult{true, RejectReason::None, engine_.submit_order(order)};
+        return GatewayExecutionResult{
+            true, RejectReason::None, engine_.submit_order(order, trades_out)};
+    }
+
+    /// Validates an incoming order and forwards valid commands to the matching engine.
+    /// Rejected orders never mutate matching engine state or advance sequence numbers.
+    [[nodiscard]] GatewayOrderResult validate_and_submit(Order order) {
+        OrderResult engine_result{};
+        const GatewayExecutionResult exec =
+            validate_and_submit(order, engine_result.trades);
+        engine_result.final_order = exec.engine_result.final_order;
+        engine_result.sequence_number = exec.engine_result.sequence_number;
+        return GatewayOrderResult{
+            exec.accepted, exec.reject_reason, std::move(engine_result)};
     }
 
     /// Validates a cancellation request against instrument registration and active ownership.
@@ -149,10 +188,15 @@ private:
         return RejectReason::None;
     }
 
-    MatchingEngine& engine_;
+    BasicMatchingEngine<BookType>& engine_;
     std::uint64_t accepted_order_count_{0};
     std::uint64_t rejected_order_count_{0};
 };
+
+template <typename BookType>
+OrderGateway(BasicMatchingEngine<BookType>&) -> OrderGateway<BookType>;
+
+using FastOrderGateway = OrderGateway<FlatOrderBook>;
 
 }  // namespace martingale
 

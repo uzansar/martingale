@@ -1,9 +1,11 @@
 #include <gtest/gtest.h>
+#include <martingale/core/trade.hpp>
 #include <martingale/engine/matching_engine.hpp>
 
 #include <cstddef>
 #include <optional>
 #include <random>
+#include <type_traits>
 #include <vector>
 
 namespace martingale::tests {
@@ -282,6 +284,170 @@ TEST(MatchingEngineTest, DeterministicTenThousandCommandSimulation) {
               engine_b.book().get_depth(Side::Buy, 1000U));
     EXPECT_EQ(engine_a.book().get_depth(Side::Sell, 1000U),
               engine_b.book().get_depth(Side::Sell, 1000U));
+}
+
+template <typename EngineType>
+void verify_buffer_reuse_for_engine() {
+    EngineType engine(1U);
+    std::vector<Trade> trade_buf;
+    trade_buf.reserve(16U);
+    const Trade* const initial_data = trade_buf.data();
+    const std::size_t initial_cap = trade_buf.capacity();
+
+    const auto r1 = engine.submit_order(
+        Order(1U, 1U, Side::Sell, OrderType::Limit, 10050, 50U, 10U), trade_buf);
+    EXPECT_EQ(r1.trade_count, 0U);
+    EXPECT_TRUE(trade_buf.empty());
+    EXPECT_EQ(trade_buf.data(), initial_data);
+    EXPECT_EQ(trade_buf.capacity(), initial_cap);
+
+    const auto r2 = engine.submit_order(
+        Order(2U, 1U, Side::Sell, OrderType::Limit, 10060, 50U, 20U), trade_buf);
+    EXPECT_EQ(r2.trade_count, 0U);
+    EXPECT_TRUE(trade_buf.empty());
+    EXPECT_EQ(trade_buf.data(), initial_data);
+    EXPECT_EQ(trade_buf.capacity(), initial_cap);
+
+    const auto cross_res = engine.submit_order(
+        Order(3U, 1U, Side::Buy, OrderType::Limit, 10060, 75U, 30U), trade_buf);
+    ASSERT_EQ(cross_res.trade_count, 2U);
+    ASSERT_EQ(trade_buf.size(), 2U);
+    EXPECT_EQ(trade_buf[0].price, 10050);
+    EXPECT_EQ(trade_buf[0].quantity, 50U);
+    EXPECT_EQ(trade_buf[1].price, 10060);
+    EXPECT_EQ(trade_buf[1].quantity, 25U);
+    EXPECT_EQ(cross_res.final_order.status, OrderStatus::Filled);
+    EXPECT_EQ(trade_buf.data(), initial_data);
+    EXPECT_EQ(trade_buf.capacity(), initial_cap);
+
+    // Non-crossing resting order clears previous trades from trade_buf without reallocating.
+    const auto rest_res = engine.submit_order(
+        Order(4U, 1U, Side::Buy, OrderType::Limit, 9990, 20U, 40U), trade_buf);
+    EXPECT_EQ(rest_res.trade_count, 0U);
+    EXPECT_TRUE(trade_buf.empty());
+    EXPECT_EQ(rest_res.final_order.status, OrderStatus::New);
+    EXPECT_EQ(trade_buf.data(), initial_data);
+    EXPECT_EQ(trade_buf.capacity(), initial_cap);
+
+    // Populate trade_buf again, then verify unknown-instrument rejection clears it.
+    const auto fill2 = engine.submit_order(
+        Order(5U, 1U, Side::Buy, OrderType::Limit, 10060, 25U, 50U), trade_buf);
+    ASSERT_EQ(fill2.trade_count, 1U);
+    ASSERT_EQ(trade_buf.size(), 1U);
+
+    const auto rej_inst = engine.submit_order(
+        Order(10U, 99U, Side::Buy, OrderType::Limit, 10000, 10U, 60U), trade_buf);
+    EXPECT_EQ(rej_inst.final_order.status, OrderStatus::Rejected);
+    EXPECT_EQ(rej_inst.trade_count, 0U);
+    EXPECT_TRUE(trade_buf.empty());
+    EXPECT_EQ(trade_buf.data(), initial_data);
+    EXPECT_EQ(trade_buf.capacity(), initial_cap);
+
+    // Populate trade_buf again, then verify invalid-order rejection clears it.
+    const auto fill3 = engine.submit_order(
+        Order(6U, 1U, Side::Sell, OrderType::Limit, 9990, 10U, 70U), trade_buf);
+    ASSERT_EQ(fill3.trade_count, 1U);
+    ASSERT_EQ(trade_buf.size(), 1U);
+
+    const auto rej_qty = engine.submit_order(
+        Order(11U, 1U, Side::Buy, OrderType::Limit, 10000, 0U, 80U), trade_buf);
+    EXPECT_EQ(rej_qty.final_order.status, OrderStatus::Rejected);
+    EXPECT_EQ(rej_qty.trade_count, 0U);
+    EXPECT_TRUE(trade_buf.empty());
+    EXPECT_EQ(trade_buf.data(), initial_data);
+    EXPECT_EQ(trade_buf.capacity(), initial_cap);
+}
+
+TEST(MatchingEngineTest, BufferReusingSubmitOrderAvoidsReallocationAndClearsStaleTrades) {
+    static_assert(std::is_trivially_copyable_v<OrderExecutionResult>);
+    verify_buffer_reuse_for_engine<MatchingEngine>();
+    verify_buffer_reuse_for_engine<FastMatchingEngine>();
+}
+
+TEST(MatchingEngineTest, BufferReusingSubmitOrderMatchesAllocatingOverloadBitForBit) {
+    struct Command {
+        bool is_cancel{false};
+        Order order{};
+        OrderId cancel_id{kInvalidOrderId};
+    };
+
+    constexpr std::size_t kNumCommands = 2000U;
+    std::mt19937_64 rng(777ULL);
+    std::uniform_int_distribution<int> action_dist(0, 99);
+    std::uniform_int_distribution<Price> price_dist(9990, 10010);
+    std::uniform_int_distribution<Quantity> qty_dist(1U, 100U);
+
+    std::vector<Command> commands;
+    commands.reserve(kNumCommands);
+    std::vector<OrderId> submitted_ids;
+    submitted_ids.reserve(kNumCommands);
+
+    OrderId next_id = 1U;
+    for (std::size_t i = 0U; i < kNumCommands; ++i) {
+        const int action = action_dist(rng);
+        if (action < 10 && !submitted_ids.empty()) {
+            std::uniform_int_distribution<std::size_t> id_dist(0U, submitted_ids.size() - 1U);
+            commands.push_back(Command{true, Order{}, submitted_ids[id_dist(rng)]});
+            continue;
+        }
+        const Side side = (action_dist(rng) < 50) ? Side::Buy : Side::Sell;
+        const OrderType type = (action < 25) ? OrderType::Market : OrderType::Limit;
+        const Price price = (type == OrderType::Market) ? kMarketOrderPrice : price_dist(rng);
+        const Quantity qty = qty_dist(rng);
+        const Timestamp ts = static_cast<Timestamp>(i + 1U) * 1000U;
+
+        const OrderId oid = next_id++;
+        submitted_ids.push_back(oid);
+        commands.push_back(Command{false, Order(oid, 1U, side, type, price, qty, ts), kInvalidOrderId});
+    }
+
+    MatchingEngine stl_alloc(1U);
+    MatchingEngine stl_reuse(1U);
+    FastMatchingEngine fast_reuse(1U);
+    stl_reuse.reserve_trades(1024U);
+    fast_reuse.reserve_trades(1024U);
+
+    std::vector<Trade> stl_buf;
+    std::vector<Trade> fast_buf;
+    stl_buf.reserve(64U);
+    fast_buf.reserve(64U);
+
+    for (const auto& cmd : commands) {
+        if (cmd.is_cancel) {
+            const auto alloc_cancel = stl_alloc.cancel_order(cmd.cancel_id);
+            EXPECT_EQ(stl_reuse.cancel_order(cmd.cancel_id), alloc_cancel);
+            EXPECT_EQ(fast_reuse.cancel_order(cmd.cancel_id), alloc_cancel);
+        } else {
+            const auto alloc_res = stl_alloc.submit_order(cmd.order);
+            const auto stl_exec = stl_reuse.submit_order(cmd.order, stl_buf);
+            const auto fast_exec = fast_reuse.submit_order(cmd.order, fast_buf);
+
+            EXPECT_EQ(stl_exec.final_order, alloc_res.final_order);
+            EXPECT_EQ(fast_exec.final_order, alloc_res.final_order);
+            EXPECT_EQ(stl_exec.sequence_number, alloc_res.sequence_number);
+            EXPECT_EQ(fast_exec.sequence_number, alloc_res.sequence_number);
+            EXPECT_EQ(stl_exec.trade_count, alloc_res.trades.size());
+            EXPECT_EQ(fast_exec.trade_count, alloc_res.trades.size());
+            EXPECT_EQ(stl_buf, alloc_res.trades);
+            EXPECT_EQ(fast_buf, alloc_res.trades);
+        }
+    }
+
+    EXPECT_GT(stl_reuse.trades().size(), 100U);
+    EXPECT_EQ(stl_reuse.trades(), stl_alloc.trades());
+    EXPECT_EQ(fast_reuse.trades(), stl_alloc.trades());
+    EXPECT_EQ(stl_reuse.next_sequence_number(), stl_alloc.next_sequence_number());
+    EXPECT_EQ(fast_reuse.next_sequence_number(), stl_alloc.next_sequence_number());
+    EXPECT_EQ(stl_reuse.next_trade_id(), stl_alloc.next_trade_id());
+    EXPECT_EQ(fast_reuse.next_trade_id(), stl_alloc.next_trade_id());
+    EXPECT_EQ(stl_reuse.book().get_depth(Side::Buy, 1000U),
+              stl_alloc.book().get_depth(Side::Buy, 1000U));
+    EXPECT_EQ(fast_reuse.book().get_depth(Side::Buy, 1000U),
+              stl_alloc.book().get_depth(Side::Buy, 1000U));
+    EXPECT_EQ(stl_reuse.book().get_depth(Side::Sell, 1000U),
+              stl_alloc.book().get_depth(Side::Sell, 1000U));
+    EXPECT_EQ(fast_reuse.book().get_depth(Side::Sell, 1000U),
+              stl_alloc.book().get_depth(Side::Sell, 1000U));
 }
 
 }  // namespace martingale::tests

@@ -2,6 +2,7 @@
 #include <martingale/book/flat_order_book.hpp>
 #include <martingale/book/order_book.hpp>
 #include <martingale/core/order.hpp>
+#include <martingale/core/trade.hpp>
 #include <martingale/core/types.hpp>
 #include <martingale/engine/matching_engine.hpp>
 #include <martingale/performance/latency_recorder.hpp>
@@ -105,6 +106,8 @@ void run_add_and_cancel_benchmark(benchmark::State& state) {
 template <typename EngineType>
 void run_resting_limit_benchmark(benchmark::State& state) {
     constexpr std::size_t kOrderCount = 1000U;
+    std::vector<Trade> trades_buf;
+    trades_buf.reserve(16U);
 
     for (auto _ : state) {
         EngineType engine(1U);
@@ -113,7 +116,8 @@ void run_resting_limit_benchmark(benchmark::State& state) {
             const Price price = (side == Side::Buy) ? (9990 - static_cast<Price>(i % 50U))
                                                     : (10010 + static_cast<Price>(i % 50U));
             const OrderId oid = static_cast<OrderId>(i + 1U);
-            auto res = engine.submit_order(Order(oid, 1U, side, OrderType::Limit, price, 100U, oid));
+            auto res = engine.submit_order(
+                Order(oid, 1U, side, OrderType::Limit, price, 100U, oid), trades_buf);
             benchmark::DoNotOptimize(res);
         }
     }
@@ -129,7 +133,8 @@ void run_resting_limit_benchmark(benchmark::State& state) {
                                                 : (10010 + static_cast<Price>(i % 50U));
         const OrderId oid = static_cast<OrderId>(i + 1U);
         recorder.measure([&]() {
-            auto res = engine.submit_order(Order(oid, 1U, side, OrderType::Limit, price, 100U, oid));
+            auto res = engine.submit_order(
+                Order(oid, 1U, side, OrderType::Limit, price, 100U, oid), trades_buf);
             benchmark::DoNotOptimize(res);
         });
     }
@@ -139,24 +144,28 @@ void run_resting_limit_benchmark(benchmark::State& state) {
 template <typename EngineType>
 void run_crossing_limit_benchmark(benchmark::State& state) {
     constexpr std::size_t kPairCount = 1000U;
+    std::vector<Trade> trades_buf;
+    trades_buf.reserve(16U);
 
     for (auto _ : state) {
         state.PauseTiming();
         EngineType engine(1U);
+        engine.reserve_trades(kPairCount);
         for (std::size_t i = 0U; i < kPairCount; ++i) {
             const Price price = 10000 + static_cast<Price>(i % 25U);
             const OrderId oid = static_cast<OrderId>(i + 1U);
-            static_cast<void>(
-                engine.submit_order(Order(oid, 1U, Side::Sell, OrderType::Limit, price, 50U, oid)));
+            static_cast<void>(engine.submit_order(
+                Order(oid, 1U, Side::Sell, OrderType::Limit, price, 50U, oid), trades_buf));
         }
         state.ResumeTiming();
 
         for (std::size_t i = 0U; i < kPairCount; ++i) {
             const Price price = 10000 + static_cast<Price>(i % 25U);
             const OrderId oid = static_cast<OrderId>(kPairCount + i + 1U);
-            auto res =
-                engine.submit_order(Order(oid, 1U, Side::Buy, OrderType::Limit, price, 50U, oid));
+            auto res = engine.submit_order(
+                Order(oid, 1U, Side::Buy, OrderType::Limit, price, 50U, oid), trades_buf);
             benchmark::DoNotOptimize(res);
+            benchmark::DoNotOptimize(trades_buf.size());
         }
     }
     state.SetItemsProcessed(static_cast<std::int64_t>(state.iterations()) *
@@ -165,19 +174,21 @@ void run_crossing_limit_benchmark(benchmark::State& state) {
     LatencyRecorder recorder;
     recorder.reserve(kPairCount);
     EngineType engine(1U);
+    engine.reserve_trades(kPairCount);
     for (std::size_t i = 0U; i < kPairCount; ++i) {
         const Price price = 10000 + static_cast<Price>(i % 25U);
         const OrderId oid = static_cast<OrderId>(i + 1U);
-        static_cast<void>(
-            engine.submit_order(Order(oid, 1U, Side::Sell, OrderType::Limit, price, 50U, oid)));
+        static_cast<void>(engine.submit_order(
+            Order(oid, 1U, Side::Sell, OrderType::Limit, price, 50U, oid), trades_buf));
     }
     for (std::size_t i = 0U; i < kPairCount; ++i) {
         const Price price = 10000 + static_cast<Price>(i % 25U);
         const OrderId oid = static_cast<OrderId>(kPairCount + i + 1U);
         recorder.measure([&]() {
-            auto res =
-                engine.submit_order(Order(oid, 1U, Side::Buy, OrderType::Limit, price, 50U, oid));
+            auto res = engine.submit_order(
+                Order(oid, 1U, Side::Buy, OrderType::Limit, price, 50U, oid), trades_buf);
             benchmark::DoNotOptimize(res);
+            benchmark::DoNotOptimize(trades_buf.size());
         });
     }
     publish_latency_counters(state, recorder.compute_stats());
@@ -187,6 +198,8 @@ template <typename EngineType>
 void run_mixed_workload_benchmark(benchmark::State& state) {
     constexpr std::size_t kCommandCount = 10000U;
     const std::vector<SimCommand> commands = generate_mixed_workload(kCommandCount, 42ULL);
+    std::vector<Trade> trades_buf;
+    trades_buf.reserve(64U);
 
     for (auto _ : state) {
         EngineType engine(1U);
@@ -195,8 +208,9 @@ void run_mixed_workload_benchmark(benchmark::State& state) {
                 auto cancelled = engine.cancel_order(cmd.cancel_id);
                 benchmark::DoNotOptimize(cancelled);
             } else {
-                auto res = engine.submit_order(cmd.order);
+                auto res = engine.submit_order(cmd.order, trades_buf);
                 benchmark::DoNotOptimize(res);
+                benchmark::DoNotOptimize(trades_buf.size());
             }
         }
     }
@@ -212,8 +226,9 @@ void run_mixed_workload_benchmark(benchmark::State& state) {
                 auto cancelled = engine.cancel_order(cmd.cancel_id);
                 benchmark::DoNotOptimize(cancelled);
             } else {
-                auto res = engine.submit_order(cmd.order);
+                auto res = engine.submit_order(cmd.order, trades_buf);
                 benchmark::DoNotOptimize(res);
+                benchmark::DoNotOptimize(trades_buf.size());
             }
         });
     }

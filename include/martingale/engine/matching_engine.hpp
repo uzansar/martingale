@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <optional>
 #include <stdexcept>
+#include <type_traits>
 #include <unordered_map>
 #include <vector>
 
@@ -22,6 +23,18 @@ struct OrderResult {
     std::vector<Trade> trades{};
     SequenceNumber sequence_number{0};
 };
+
+/// Lightweight, heap-free execution summary returned by the buffer-reusing
+/// submit_order() overload. Resulting trades are written into the caller-owned buffer.
+struct OrderExecutionResult {
+    Order final_order{};
+    SequenceNumber sequence_number{0};
+    std::size_t trade_count{0};
+
+    [[nodiscard]] constexpr bool operator==(const OrderExecutionResult&) const noexcept = default;
+};
+
+static_assert(std::is_trivially_copyable_v<OrderExecutionResult>);
 
 /// Single-threaded, deterministic price-time priority matching engine parameterized
 /// by order book implementation (OrderBook STL baseline or FlatOrderBook pooled engine).
@@ -86,25 +99,41 @@ public:
     [[nodiscard]] const BookType& book() const noexcept { return default_book_; }
 
     [[nodiscard]] const std::vector<Trade>& trades() const noexcept { return trades_; }
+
+    /// Pre-reserves capacity in the engine's cumulative trade history vector.
+    void reserve_trades(std::size_t capacity) { trades_.reserve(capacity); }
+
     [[nodiscard]] SequenceNumber next_sequence_number() const noexcept {
         return next_sequence_number_;
     }
     [[nodiscard]] TradeId next_trade_id() const noexcept { return next_trade_id_; }
 
-    /// Processes an incoming Limit or Market order under strict price-time priority.
-    /// Rejects malformed or duplicate-ID orders without mutating any book state.
-    [[nodiscard]] OrderResult submit_order(Order order) {
+    /// Processes an incoming Limit or Market order under strict price-time priority,
+    /// writing resulting trades into the caller-owned buffer (cleared on entry) to avoid
+    /// per-order heap allocations on the hot path.
+    [[nodiscard]] OrderExecutionResult submit_order(Order order, std::vector<Trade>& trades_out) {
+        trades_out.clear();
         const SequenceNumber cmd_seq = next_sequence_number_++;
         if (order.instrument_id == default_instrument_id_) {
-            return process_order_on_book(order, default_book_, true, cmd_seq);
+            return process_order_on_book(order, default_book_, true, cmd_seq, trades_out);
         }
 
         const auto book_it = extra_books_.find(order.instrument_id);
         if (book_it == extra_books_.end()) {
             order.reject();
-            return OrderResult{order, {}, cmd_seq};
+            return OrderExecutionResult{order, cmd_seq, 0U};
         }
-        return process_order_on_book(order, book_it->second, false, cmd_seq);
+        return process_order_on_book(order, book_it->second, false, cmd_seq, trades_out);
+    }
+
+    /// Processes an incoming Limit or Market order under strict price-time priority.
+    /// Rejects malformed or duplicate-ID orders without mutating any book state.
+    [[nodiscard]] OrderResult submit_order(Order order) {
+        OrderResult result{};
+        const OrderExecutionResult exec = submit_order(order, result.trades);
+        result.final_order = exec.final_order;
+        result.sequence_number = exec.sequence_number;
+        return result;
     }
 
     /// Cancels an active order scoped to a specific InstrumentId.
@@ -154,16 +183,16 @@ private:
         return instrument_id;
     }
 
-    [[nodiscard]] OrderResult process_order_on_book(Order order, BookType& target_book,
-                                                    bool is_default_book,
-                                                    SequenceNumber cmd_seq) {
+    [[nodiscard]] OrderExecutionResult process_order_on_book(Order order, BookType& target_book,
+                                                             bool is_default_book,
+                                                             SequenceNumber cmd_seq,
+                                                             std::vector<Trade>& trades_out) {
         if (!is_valid_new_order(order)) {
             order.reject();
-            return OrderResult{order, {}, cmd_seq};
+            return OrderExecutionResult{order, cmd_seq, 0U};
         }
 
         const Side resting_side = opposite_side(order.side);
-        OrderResult result{order, {}, cmd_seq};
 
         while (order.remaining_quantity > 0U) {
             const Order* resting = target_book.best_order(resting_side);
@@ -196,7 +225,7 @@ private:
                 .instrument_id = target_book.instrument_id(),
                 .aggressor_side = order.side,
             };
-            result.trades.push_back(trade);
+            trades_out.push_back(trade);
             trades_.push_back(trade);
         }
 
@@ -211,8 +240,7 @@ private:
             }
         }
 
-        result.final_order = order;
-        return result;
+        return OrderExecutionResult{order, cmd_seq, trades_out.size()};
     }
 
     [[nodiscard]] bool is_valid_new_order(const Order& order) const noexcept {
