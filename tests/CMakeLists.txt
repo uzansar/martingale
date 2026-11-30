@@ -25,12 +25,20 @@ add_executable(martingale_tests
     test_market_simulator.cpp
     test_microstructure_metrics.cpp
     test_end_to_end_stress.cpp
+    test_exchange_daemon.cpp
 )
+
+add_dependencies(martingale_tests martingale_server)
 
 target_link_libraries(martingale_tests
     PRIVATE
         martingale_core
         GTest::gtest_main
+)
+
+target_compile_definitions(martingale_tests
+    PRIVATE
+        MARTINGALE_SERVER_BIN="$<TARGET_FILE:martingale_server>"
 )
 
 include(GoogleTest)

@@ -12,6 +12,7 @@
 #include <istream>
 #include <optional>
 #include <ostream>
+#include <span>
 #include <stdexcept>
 #include <type_traits>
 #include <vector>
@@ -122,6 +123,19 @@ public:
         }
     }
 
+    /// Convenience helper recording an incoming order command plus resulting accepted/trade events
+    /// from a buffer-reusing OrderExecutionResult.
+    void record_submission(const Order& raw_order, const OrderExecutionResult& result,
+                           std::span<const Trade> trades) {
+        record_submit_order(raw_order);
+        if (result.final_order.status != OrderStatus::Rejected) {
+            record_order_accepted(result.final_order, result.sequence_number);
+            for (const auto& trade : trades) {
+                record_trade(trade);
+            }
+        }
+    }
+
     /// Convenience helper recording a cancel command plus optional OrderCancelled outcome.
     void record_cancellation(InstrumentId instrument_id, OrderId order_id,
                              const std::optional<Order>& cancelled, SequenceNumber engine_seq,
@@ -201,8 +215,9 @@ struct ReplayVerificationResult {
 /// that replayed outputs match all recorded lifecycle and trade events.
 class ReplayEngine {
 public:
-    [[nodiscard]] static ReplayVerificationResult replay_into(const EventJournal& journal,
-                                                              MatchingEngine& target_engine) {
+    template <typename BookType>
+    [[nodiscard]] static ReplayVerificationResult replay_into(
+        const EventJournal& journal, BasicMatchingEngine<BookType>& target_engine) {
         ReplayVerificationResult verification;
         std::optional<OrderResult> last_order_result;
         std::size_t trade_cursor{0};
