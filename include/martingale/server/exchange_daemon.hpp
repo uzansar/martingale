@@ -474,7 +474,7 @@ private:
 
         // Ensure aggressor user fills are emitted even for immediately filled orders.
         user_order_ids_.insert(oid);
-        process_trades_for_events(trade_buf_, out);
+        process_trades_for_events(trade_buf_, out, oid, order.initial_quantity);
         if (!gw_res.engine_result.final_order.is_active()) {
             user_order_ids_.erase(oid);
             client_order_ids_.erase(oid);
@@ -573,8 +573,12 @@ private:
         out.push_back(format_book_snapshot());
     }
 
-    void process_trades_for_events(std::span<const Trade> trades, std::vector<std::string>& out) {
+    void process_trades_for_events(std::span<const Trade> trades, std::vector<std::string>& out,
+                                   OrderId aggressor_oid = kInvalidOrderId,
+                                   Quantity aggressor_initial_qty = 0U) {
         const auto& book = engine_->book(config_.instrument_id);
+        Quantity aggressor_remaining = aggressor_initial_qty;
+        std::vector<OrderId> completed_user_orders;
         for (const auto& trade : trades) {
             out.push_back(format_trade(trade));
 
@@ -587,8 +591,10 @@ private:
                 agents_[seller_bot->second]->on_fill(Side::Sell, trade.price, trade.quantity);
             }
 
-            emit_user_fill_if_tracked(trade.buyer_order_id, Side::Buy, trade, book, out);
-            emit_user_fill_if_tracked(trade.seller_order_id, Side::Sell, trade, book, out);
+            emit_user_fill_if_tracked(trade.buyer_order_id, Side::Buy, trade, book, out,
+                                      aggressor_oid, aggressor_remaining, completed_user_orders);
+            emit_user_fill_if_tracked(trade.seller_order_id, Side::Sell, trade, book, out,
+                                      aggressor_oid, aggressor_remaining, completed_user_orders);
 
             const OrderId resting_id =
                 (trade.aggressor_side == Side::Buy) ? trade.seller_order_id : trade.buyer_order_id;
@@ -596,23 +602,37 @@ private:
                 bot_order_owners_.erase(resting_id);
             }
         }
+        for (const OrderId done_oid : completed_user_orders) {
+            user_order_ids_.erase(done_oid);
+            client_order_ids_.erase(done_oid);
+        }
     }
 
     void emit_user_fill_if_tracked(OrderId oid, Side side, const Trade& trade,
-                                   const FlatOrderBook& book, std::vector<std::string>& out) {
+                                   const FlatOrderBook& book, std::vector<std::string>& out,
+                                   OrderId aggressor_oid, Quantity& aggressor_remaining,
+                                   std::vector<OrderId>& completed_user_orders) {
         if (!user_order_ids_.contains(oid)) {
             return;
         }
         const Order* active = book.find_order(oid);
-        const Quantity remaining = (active != nullptr) ? active->remaining_quantity : 0U;
+        Quantity remaining = 0U;
+        if (aggressor_oid != kInvalidOrderId && oid == aggressor_oid) {
+            aggressor_remaining =
+                (aggressor_remaining >= trade.quantity) ? (aggressor_remaining - trade.quantity)
+                                                        : 0U;
+            remaining = aggressor_remaining;
+        } else {
+            remaining = (active != nullptr) ? active->remaining_quantity : 0U;
+        }
+
         std::string cid;
         if (const auto it = client_order_ids_.find(oid); it != client_order_ids_.end()) {
             cid = it->second;
         }
         out.push_back(format_user_fill(oid, cid, side, trade, remaining));
         if (active == nullptr) {
-            user_order_ids_.erase(oid);
-            client_order_ids_.erase(oid);
+            completed_user_orders.push_back(oid);
         }
     }
 

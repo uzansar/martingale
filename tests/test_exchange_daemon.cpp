@@ -278,4 +278,54 @@ TEST(ExchangeDaemonTest, WalCrashRecoveryParityAfterSigkill) {
               extract_scalar_field(pre_crash_snap, "sequence"));
 }
 
+TEST(ExchangeDaemonTest, MultiFillSweepEmitsAllUserFillsWithRunningRemainingQty) {
+    ExchangeDaemon daemon;
+
+    // Seed 3 resting SELL levels totaling 100 shares (40 + 40 + 20)
+    static_cast<void>(daemon.handle_command_line(
+        R"({"cmd":"submit_order","side":"SELL","order_type":"LIMIT","price":10010,"qty":40,"client_order_id":"s1"})"));
+    static_cast<void>(daemon.handle_command_line(
+        R"({"cmd":"submit_order","side":"SELL","order_type":"LIMIT","price":10020,"qty":40,"client_order_id":"s2"})"));
+    static_cast<void>(daemon.handle_command_line(
+        R"({"cmd":"submit_order","side":"SELL","order_type":"LIMIT","price":10030,"qty":20,"client_order_id":"s3"})"));
+
+    const auto sweep_res = daemon.handle_command_line(
+        R"({"cmd":"submit_order","side":"BUY","order_type":"MARKET","qty":100,"client_order_id":"sweep-1"})");
+
+    EXPECT_TRUE(contains_substr(
+        sweep_res,
+        R"("type":"user_fill","order_id":4,"client_order_id":"sweep-1","side":"Buy","price":10010,"qty":40,"remaining_qty":60)"));
+    EXPECT_TRUE(contains_substr(
+        sweep_res,
+        R"("type":"user_fill","order_id":4,"client_order_id":"sweep-1","side":"Buy","price":10020,"qty":40,"remaining_qty":20)"));
+    EXPECT_TRUE(contains_substr(
+        sweep_res,
+        R"("type":"user_fill","order_id":4,"client_order_id":"sweep-1","side":"Buy","price":10030,"qty":20,"remaining_qty":0)"));
+    EXPECT_TRUE(daemon.engine().book().empty());
+
+    // Partially-filled crossing LIMIT BUY (70 qty) sweeping 2 levels (30 + 20) then resting 20
+    static_cast<void>(daemon.handle_command_line(
+        R"({"cmd":"submit_order","side":"SELL","order_type":"LIMIT","price":10010,"qty":30,"client_order_id":"p1"})"));
+    static_cast<void>(daemon.handle_command_line(
+        R"({"cmd":"submit_order","side":"SELL","order_type":"LIMIT","price":10020,"qty":20,"client_order_id":"p2"})"));
+
+    const auto partial_res = daemon.handle_command_line(
+        R"({"cmd":"submit_order","side":"BUY","order_type":"LIMIT","price":10020,"qty":70,"client_order_id":"cross-rest"})");
+
+    EXPECT_TRUE(contains_substr(
+        partial_res,
+        R"("type":"user_fill","order_id":7,"client_order_id":"cross-rest","side":"Buy","price":10010,"qty":30,"remaining_qty":40)"));
+    EXPECT_TRUE(contains_substr(
+        partial_res,
+        R"("type":"user_fill","order_id":7,"client_order_id":"cross-rest","side":"Buy","price":10020,"qty":20,"remaining_qty":20)"));
+
+    // Subsequent aggressive SELL hitting the resting 20 still emits user_fill with remaining_qty:0
+    const auto rest_fill = daemon.handle_command_line(
+        R"({"cmd":"submit_order","side":"SELL","order_type":"MARKET","qty":20,"client_order_id":"take-rest"})");
+    EXPECT_TRUE(contains_substr(
+        rest_fill,
+        R"("type":"user_fill","order_id":7,"client_order_id":"cross-rest","side":"Buy","price":10020,"qty":20,"remaining_qty":0)"));
+    EXPECT_TRUE(daemon.engine().book().empty());
+}
+
 }  // namespace martingale::tests
