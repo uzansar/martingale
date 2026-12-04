@@ -211,4 +211,41 @@ TEST(JournalAndMarketDataTest, MarketDataPublisherGeneratesConfigurableL2Snapsho
     EXPECT_EQ(callback_log[0].md_sequence, snap.md_sequence);
 }
 
+TEST(JournalAndMarketDataTest, AppendOnlyWalRoundTripAndPartialTailTolerance) {
+    FastMatchingEngine live_engine(1U);
+    EventJournal writer_journal;
+    std::vector<Trade> trade_buf;
+
+    std::stringstream wal_stream(std::ios::in | std::ios::out | std::ios::binary);
+    EventJournal::write_append_header(wal_stream);
+
+    const Order o1(1U, 1U, Side::Sell, OrderType::Limit, 10050, 100U, 10U);
+    const auto r1 = live_engine.submit_order(o1, trade_buf);
+    writer_journal.record_submission(o1, r1, trade_buf);
+    static_cast<void>(writer_journal.append_records_to_stream(wal_stream, 0U));
+    writer_journal.discard_records_keep_sequence();
+
+    const Order o2(2U, 1U, Side::Buy, OrderType::Limit, 10050, 40U, 20U);
+    const auto r2 = live_engine.submit_order(o2, trade_buf);
+    writer_journal.record_submission(o2, r2, trade_buf);
+    static_cast<void>(writer_journal.append_records_to_stream(wal_stream, 0U));
+    writer_journal.discard_records_keep_sequence();
+
+    // Append truncated partial bytes simulating an abrupt SIGKILL mid-write
+    const std::string truncated_tail(16U, '\x5A');
+    wal_stream.write(truncated_tail.data(), static_cast<std::streamsize>(truncated_tail.size()));
+
+    wal_stream.seekg(0);
+    const EventJournal loaded = EventJournal::load_from_stream(wal_stream);
+    EXPECT_EQ(loaded.size(), 5U);  // Submit(o1), Accepted(o1), Submit(o2), Accepted(o2), Trade
+
+    FastMatchingEngine replayed_engine(1U);
+    const ReplayVerificationResult replay_status = ReplayEngine::replay_into(loaded, replayed_engine);
+    EXPECT_TRUE(replay_status.matches_recorded_events);
+    EXPECT_EQ(replay_status.commands_replayed, 2U);
+    EXPECT_EQ(replay_status.trades_replayed, 1U);
+    EXPECT_EQ(replayed_engine.book().best_ask(), 10050);
+    EXPECT_EQ(replayed_engine.book().best_ask_quantity(), 60U);
+}
+
 }  // namespace martingale::tests

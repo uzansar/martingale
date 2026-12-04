@@ -103,6 +103,16 @@ public:
     /// Pre-reserves capacity in the engine's cumulative trade history vector.
     void reserve_trades(std::size_t capacity) { trades_.reserve(capacity); }
 
+    /// Controls whether executed trades are retained in the in-memory trades() vector.
+    void set_retain_trade_history(bool retain) noexcept { retain_trade_history_ = retain; }
+
+    [[nodiscard]] bool retain_trade_history() const noexcept { return retain_trade_history_; }
+
+    /// Clears retained trade history from RAM without resetting total_trade_count().
+    void clear_trades() noexcept { trades_.clear(); }
+
+    [[nodiscard]] std::uint64_t total_trade_count() const noexcept { return total_trade_count_; }
+
     [[nodiscard]] SequenceNumber next_sequence_number() const noexcept {
         return next_sequence_number_;
     }
@@ -226,7 +236,10 @@ private:
                 .aggressor_side = order.side,
             };
             trades_out.push_back(trade);
-            trades_.push_back(trade);
+            ++total_trade_count_;
+            if (retain_trade_history_) {
+                trades_.push_back(trade);
+            }
         }
 
         if (order.remaining_quantity > 0U) {
@@ -279,6 +292,8 @@ private:
     std::unordered_map<InstrumentId, BookType> extra_books_{};
     std::unordered_map<OrderId, InstrumentId> active_extra_order_instruments_{};
     std::vector<Trade> trades_{};
+    bool retain_trade_history_{true};
+    std::uint64_t total_trade_count_{0};
     SequenceNumber next_sequence_number_{1};
     TradeId next_trade_id_{1};
 };

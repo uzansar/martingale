@@ -450,4 +450,36 @@ TEST(MatchingEngineTest, BufferReusingSubmitOrderMatchesAllocatingOverloadBitFor
               stl_alloc.book().get_depth(Side::Sell, 1000U));
 }
 
+TEST(MatchingEngineTest, UnretainedTradeHistoryBoundsMemoryAndTracksTotalCount) {
+    FastMatchingEngine engine(1U);
+    EXPECT_TRUE(engine.retain_trade_history());
+    engine.set_retain_trade_history(false);
+    EXPECT_FALSE(engine.retain_trade_history());
+
+    std::vector<Trade> trades_out;
+    static_cast<void>(engine.submit_order(
+        Order(1U, 1U, Side::Sell, OrderType::Limit, 10050, 50U, 10U), trades_out));
+    static_cast<void>(engine.submit_order(
+        Order(2U, 1U, Side::Sell, OrderType::Limit, 10060, 50U, 20U), trades_out));
+    const auto exec = engine.submit_order(
+        Order(3U, 1U, Side::Buy, OrderType::Limit, 10060, 80U, 30U), trades_out);
+
+    EXPECT_EQ(exec.trade_count, 2U);
+    EXPECT_EQ(trades_out.size(), 2U);
+    EXPECT_TRUE(engine.trades().empty());
+    EXPECT_EQ(engine.total_trade_count(), 2U);
+
+    // Re-enable retention, record one trade, and verify clear_trades() preserves total_trade_count().
+    engine.set_retain_trade_history(true);
+    const auto exec2 = engine.submit_order(
+        Order(4U, 1U, Side::Buy, OrderType::Limit, 10060, 20U, 40U), trades_out);
+    EXPECT_EQ(exec2.trade_count, 1U);
+    EXPECT_EQ(engine.trades().size(), 1U);
+    EXPECT_EQ(engine.total_trade_count(), 3U);
+
+    engine.clear_trades();
+    EXPECT_TRUE(engine.trades().empty());
+    EXPECT_EQ(engine.total_trade_count(), 3U);
+}
+
 }  // namespace martingale::tests

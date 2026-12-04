@@ -277,7 +277,7 @@ private:
 
     void init_engine_and_gateway() {
         engine_ = std::make_unique<FastMatchingEngine>(config_.instrument_id);
-        engine_->reserve_trades(4096U);
+        engine_->set_retain_trade_history(false);
         gateway_ = std::make_unique<FastOrderGateway>(*engine_);
     }
 
@@ -285,11 +285,22 @@ private:
         if (config_.wal_path.empty() || !std::filesystem::exists(config_.wal_path)) {
             return;
         }
-        std::ifstream in(config_.wal_path, std::ios::binary);
-        if (!in) {
-            return;
+        bool is_append_format = false;
+        EventJournal loaded;
+        {
+            std::ifstream in(config_.wal_path, std::ios::binary);
+            if (!in) {
+                return;
+            }
+            loaded = EventJournal::load_from_stream(in);
+            in.clear();
+            in.seekg(8, std::ios::beg);
+            std::uint64_t hdr_count = 0U;
+            if (in.read(reinterpret_cast<char*>(&hdr_count),
+                        static_cast<std::streamsize>(sizeof(hdr_count)))) {
+                is_append_format = (hdr_count == EventJournal::kAppendOnlySentinelCount);
+            }
         }
-        EventJournal loaded = EventJournal::load_from_stream(in);
         const ReplayVerificationResult verification = ReplayEngine::replay_into(loaded, *engine_);
 
         OrderId max_id = 0U;
@@ -310,25 +321,33 @@ private:
         }
 
         journal_ = std::move(loaded);
+        if (is_append_format) {
+            wal_stream_.open(config_.wal_path, std::ios::binary | std::ios::app);
+        } else {
+            wal_stream_.open(config_.wal_path, std::ios::binary | std::ios::trunc);
+            EventJournal::write_append_header(wal_stream_);
+            static_cast<void>(journal_.append_records_to_stream(wal_stream_, 0U));
+            wal_stream_.flush();
+        }
+        journal_.discard_records_keep_sequence();
         recovered_from_wal_ = true;
         wal_commands_replayed_ = verification.commands_replayed;
     }
 
-    void persist_wal() const {
-        if (config_.wal_path.empty()) {
+    void persist_wal() {
+        if (config_.wal_path.empty() || journal_.empty()) {
             return;
         }
-        if (config_.wal_path.has_parent_path()) {
-            std::filesystem::create_directories(config_.wal_path.parent_path());
+        if (!wal_stream_.is_open()) {
+            if (config_.wal_path.has_parent_path()) {
+                std::filesystem::create_directories(config_.wal_path.parent_path());
+            }
+            wal_stream_.open(config_.wal_path, std::ios::binary | std::ios::trunc);
+            EventJournal::write_append_header(wal_stream_);
         }
-        std::filesystem::path tmp_path = config_.wal_path;
-        tmp_path += ".tmp";
-        {
-            std::ofstream out(tmp_path, std::ios::binary | std::ios::trunc);
-            journal_.save_to_stream(out);
-            out.flush();
-        }
-        std::filesystem::rename(tmp_path, config_.wal_path);
+        static_cast<void>(journal_.append_records_to_stream(wal_stream_, 0U));
+        wal_stream_.flush();
+        journal_.discard_records_keep_sequence();
     }
 
     void rebuild_agents_for_regime(MarketRegime target_regime) {
@@ -551,6 +570,9 @@ private:
     void handle_reset(std::vector<std::string>& out) {
         init_engine_and_gateway();
         journal_.clear();
+        if (wal_stream_.is_open()) {
+            wal_stream_.close();
+        }
         if (!config_.wal_path.empty()) {
             std::error_code ec;
             std::filesystem::remove(config_.wal_path, ec);
@@ -695,7 +717,7 @@ private:
            << ",\"tick_count\":" << tick_count_
            << ",\"tick_latency_ns\":" << last_tick_latency_ns_
            << ",\"sequence\":" << (engine_->next_sequence_number() - 1U)
-           << ",\"trade_count\":" << engine_->trades().size()
+           << ",\"trade_count\":" << engine_->total_trade_count()
            << ",\"accepted_orders\":" << gateway_->accepted_order_count()
            << ",\"rejected_orders\":" << gateway_->rejected_order_count()
            << ",\"active_orders\":" << book.active_order_count()
@@ -953,6 +975,7 @@ private:
     std::unique_ptr<FastMatchingEngine> engine_{};
     std::unique_ptr<FastOrderGateway> gateway_{};
     EventJournal journal_{};
+    std::ofstream wal_stream_{};
     std::vector<Trade> trade_buf_{};
     std::vector<std::unique_ptr<TradingAgent>> agents_{};
     std::unordered_map<OrderId, std::size_t> bot_order_owners_{};

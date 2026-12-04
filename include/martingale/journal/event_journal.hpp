@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <istream>
+#include <limits>
 #include <optional>
 #include <ostream>
 #include <span>
@@ -146,6 +147,37 @@ public:
         }
     }
 
+    static constexpr std::uint64_t kAppendOnlySentinelCount =
+        std::numeric_limits<std::uint64_t>::max();
+
+    /// Writes the MTGLJRN1 append-only WAL header (using kAppendOnlySentinelCount).
+    static void write_append_header(std::ostream& out) {
+        out.write(kMagic.data(), static_cast<std::streamsize>(kMagic.size()));
+        constexpr std::uint64_t sentinel = kAppendOnlySentinelCount;
+        out.write(reinterpret_cast<const char*>(&sentinel),
+                  static_cast<std::streamsize>(sizeof(sentinel)));
+        if (!out) {
+            throw std::runtime_error("Failed writing EventJournal append header");
+        }
+    }
+
+    /// Appends records in [from_index, size()) to a binary stream, returning size().
+    std::size_t append_records_to_stream(std::ostream& out, std::size_t from_index = 0U) const {
+        if (from_index >= records_.size()) {
+            return records_.size();
+        }
+        const std::size_t delta = records_.size() - from_index;
+        const auto byte_count = static_cast<std::streamsize>(delta * sizeof(JournalRecord));
+        out.write(reinterpret_cast<const char*>(records_.data() + from_index), byte_count);
+        if (!out) {
+            throw std::runtime_error("Failed appending EventJournal records to stream");
+        }
+        return records_.size();
+    }
+
+    /// Frees retained in-memory records after WAL flush while preserving next_journal_sequence().
+    void discard_records_keep_sequence() noexcept { records_.clear(); }
+
     void save_to_stream(std::ostream& out) const {
         out.write(kMagic.data(), static_cast<std::streamsize>(kMagic.size()));
         const std::uint64_t count = records_.size();
@@ -175,6 +207,23 @@ public:
         }
 
         EventJournal journal;
+        if (count == kAppendOnlySentinelCount) {
+            JournalRecord rec{};
+            while (in.read(reinterpret_cast<char*>(&rec),
+                           static_cast<std::streamsize>(sizeof(JournalRecord))) ||
+                   in.gcount() > 0) {
+                if (in.gcount() != static_cast<std::streamsize>(sizeof(JournalRecord))) {
+                    // Tolerate a truncated trailing partial record after an abrupt crash.
+                    break;
+                }
+                journal.records_.push_back(rec);
+            }
+            if (!journal.records_.empty()) {
+                journal.next_journal_sequence_ = journal.records_.back().journal_sequence + 1U;
+            }
+            return journal;
+        }
+
         if (count > 0U) {
             journal.records_.resize(static_cast<std::size_t>(count));
             const auto byte_count =
