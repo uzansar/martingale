@@ -33,6 +33,7 @@ public:
 
     [[nodiscard]] InstrumentId instrument_id() const noexcept { return instrument_id_; }
     [[nodiscard]] bool empty() const noexcept { return order_lookup_.empty(); }
+    [[nodiscard]] bool has_capacity() const noexcept { return true; }
     [[nodiscard]] std::size_t active_order_count() const noexcept { return order_lookup_.size(); }
     [[nodiscard]] std::size_t bid_level_count() const noexcept { return bids_.size(); }
     [[nodiscard]] std::size_t ask_level_count() const noexcept { return asks_.size(); }
@@ -116,7 +117,14 @@ public:
 
         const auto order_it = (order.side == Side::Buy) ? insert_into_map(bids_, order)
                                                         : insert_into_map(asks_, order);
-        order_lookup_.emplace(order.id, OrderLocation{order.side, order.price, order_it});
+        try {
+            order_lookup_.emplace(order.id, OrderLocation{order.side, order.price, order_it});
+        } catch (...) {
+            static_cast<void>((order.side == Side::Buy)
+                                  ? remove_from_map(bids_, order.price, order_it)
+                                  : remove_from_map(asks_, order.price, order_it));
+            throw;
+        }
         return true;
     }
 

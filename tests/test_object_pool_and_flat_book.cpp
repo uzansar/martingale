@@ -195,4 +195,45 @@ TEST(ObjectPoolAndFlatBookTest, FastMatchingEngineBitForBitEquivalenceWithStlBas
               stl_engine.book().get_depth(Side::Sell, 1000U));
 }
 
+TEST(ObjectPoolAndFlatBookTest, FlatOpenAddressedLookupPastDefaultCapacityAndPoolHeadroom) {
+    FlatOrderBook book(1U, 64U);
+    EXPECT_EQ(book.capacity(), 64U);
+    EXPECT_TRUE(book.has_capacity());
+
+    ASSERT_TRUE(book.add_order(Order(20'000U, 1U, Side::Buy, OrderType::Limit, 10000, 10U, 1U)));
+    ASSERT_TRUE(book.add_order(Order(50'000U, 1U, Side::Sell, OrderType::Limit, 10050, 20U, 2U)));
+    ASSERT_TRUE(
+        book.add_order(Order(10'000'000'000ULL, 1U, Side::Buy, OrderType::Limit, 9990, 30U, 3U)));
+
+    ASSERT_NE(book.find_order(20'000U), nullptr);
+    ASSERT_NE(book.find_order(50'000U), nullptr);
+    ASSERT_NE(book.find_order(10'000'000'000ULL), nullptr);
+
+    // Churn 500 add+cancel cycles past kDefaultPoolCapacity to verify backward-shift deletion
+    for (OrderId id = 30'000U; id < 30'500U; ++id) {
+        ASSERT_TRUE(book.add_order(Order(id, 1U, Side::Buy, OrderType::Limit, 10010, 5U, id)));
+        ASSERT_NE(book.find_order(id), nullptr);
+        ASSERT_TRUE(book.cancel_order(id).has_value());
+        EXPECT_EQ(book.find_order(id), nullptr);
+    }
+
+    ASSERT_NE(book.find_order(20'000U), nullptr);
+    ASSERT_NE(book.find_order(50'000U), nullptr);
+    ASSERT_NE(book.find_order(10'000'000'000ULL), nullptr);
+
+    // Pool headroom exhaustion check
+    FlatOrderBook small_book(1U, 2U);
+    ASSERT_TRUE(small_book.add_order(Order(1U, 1U, Side::Buy, OrderType::Limit, 10000, 10U, 1U)));
+    ASSERT_TRUE(small_book.add_order(Order(2U, 1U, Side::Sell, OrderType::Limit, 10050, 10U, 2U)));
+    EXPECT_FALSE(small_book.has_capacity());
+    EXPECT_THROW(
+        static_cast<void>(
+            small_book.add_order(Order(3U, 1U, Side::Buy, OrderType::Limit, 10010, 10U, 3U))),
+        std::bad_alloc);
+    EXPECT_EQ(small_book.active_order_count(), 2U);
+
+    ASSERT_TRUE(small_book.cancel_order(1U).has_value());
+    EXPECT_TRUE(small_book.has_capacity());
+}
+
 }  // namespace martingale::tests

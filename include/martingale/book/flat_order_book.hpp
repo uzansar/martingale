@@ -10,7 +10,6 @@
 #include <cstddef>
 #include <optional>
 #include <stdexcept>
-#include <unordered_map>
 #include <vector>
 
 namespace martingale {
@@ -122,13 +121,16 @@ public:
                            std::size_t pool_capacity = kDefaultPoolCapacity)
         : instrument_id_(instrument_id),
           pool_(pool_capacity),
-          direct_lookup_(pool_capacity, nullptr) {
+          lookup_table_(next_power_of_two(std::max<std::size_t>(pool_capacity * 2U, 16U))),
+          lookup_mask_(lookup_table_.size() - 1U) {
         bids_.reserve(256U);
         asks_.reserve(256U);
     }
 
     [[nodiscard]] InstrumentId instrument_id() const noexcept { return instrument_id_; }
     [[nodiscard]] bool empty() const noexcept { return pool_.active_count() == 0U; }
+    [[nodiscard]] bool has_capacity() const noexcept { return pool_.available_count() > 0U; }
+    [[nodiscard]] std::size_t capacity() const noexcept { return pool_.capacity(); }
     [[nodiscard]] std::size_t active_order_count() const noexcept { return pool_.active_count(); }
     [[nodiscard]] std::size_t bid_level_count() const noexcept { return bids_.size(); }
     [[nodiscard]] std::size_t ask_level_count() const noexcept { return asks_.size(); }
@@ -181,6 +183,9 @@ public:
     }
 
     [[nodiscard]] bool add_order(const Order& order) {
+        if (order.id == kInvalidOrderId) {
+            throw std::invalid_argument("OrderId must be non-zero");
+        }
         if (order.instrument_id != instrument_id_) {
             throw std::invalid_argument("Order instrument_id does not match FlatOrderBook");
         }
@@ -198,10 +203,15 @@ public:
         }
 
         IntrusiveOrderNode* node = pool_.acquire(order);
-        if (order.side == Side::Buy) {
-            insert_into_levels(bids_, node, true);
-        } else {
-            insert_into_levels(asks_, node, false);
+        try {
+            if (order.side == Side::Buy) {
+                insert_into_levels(bids_, node, true);
+            } else {
+                insert_into_levels(asks_, node, false);
+            }
+        } catch (...) {
+            pool_.release(node);
+            throw;
         }
         store_node(order.id, node);
         return true;
@@ -249,27 +259,68 @@ public:
 private:
     using LevelVector = std::vector<IntrusivePriceLevel>;
 
-    [[nodiscard]] IntrusiveOrderNode* lookup_node(OrderId id) const noexcept {
-        if (id < direct_lookup_.size()) {
-            return direct_lookup_[id];
+    struct LookupSlot {
+        OrderId key{kInvalidOrderId};
+        IntrusiveOrderNode* node{nullptr};
+    };
+
+    [[nodiscard]] static std::size_t next_power_of_two(std::size_t n) noexcept {
+        std::size_t cap = 16U;
+        while (cap < n) {
+            cap <<= 1U;
         }
-        const auto it = sparse_lookup_.find(id);
-        return (it == sparse_lookup_.end()) ? nullptr : it->second;
+        return cap;
     }
 
-    void store_node(OrderId id, IntrusiveOrderNode* node) {
-        if (id < direct_lookup_.size()) {
-            direct_lookup_[id] = node;
-        } else {
-            sparse_lookup_.emplace(id, node);
+    [[nodiscard]] std::size_t hash_index(OrderId id) const noexcept {
+        return static_cast<std::size_t>((id * 11400714819323198485ULL) >> 32U) & lookup_mask_;
+    }
+
+    [[nodiscard]] IntrusiveOrderNode* lookup_node(OrderId id) const noexcept {
+        if (id == kInvalidOrderId) {
+            return nullptr;
         }
+        std::size_t idx = hash_index(id);
+        while (lookup_table_[idx].key != kInvalidOrderId) {
+            if (lookup_table_[idx].key == id) {
+                return lookup_table_[idx].node;
+            }
+            idx = (idx + 1U) & lookup_mask_;
+        }
+        return nullptr;
+    }
+
+    void store_node(OrderId id, IntrusiveOrderNode* node) noexcept {
+        std::size_t idx = hash_index(id);
+        while (lookup_table_[idx].key != kInvalidOrderId) {
+            idx = (idx + 1U) & lookup_mask_;
+        }
+        lookup_table_[idx] = LookupSlot{id, node};
     }
 
     void erase_node_entry(OrderId id) noexcept {
-        if (id < direct_lookup_.size()) {
-            direct_lookup_[id] = nullptr;
-        } else {
-            sparse_lookup_.erase(id);
+        if (id == kInvalidOrderId) {
+            return;
+        }
+        std::size_t idx = hash_index(id);
+        while (lookup_table_[idx].key != kInvalidOrderId) {
+            if (lookup_table_[idx].key == id) {
+                std::size_t gap = idx;
+                std::size_t next = (gap + 1U) & lookup_mask_;
+                while (lookup_table_[next].key != kInvalidOrderId) {
+                    const std::size_t ideal = hash_index(lookup_table_[next].key);
+                    const std::size_t dist_next = (next - ideal) & lookup_mask_;
+                    const std::size_t dist_gap = (gap - ideal) & lookup_mask_;
+                    if (dist_gap < dist_next) {
+                        lookup_table_[gap] = lookup_table_[next];
+                        gap = next;
+                    }
+                    next = (next + 1U) & lookup_mask_;
+                }
+                lookup_table_[gap] = LookupSlot{};
+                return;
+            }
+            idx = (idx + 1U) & lookup_mask_;
         }
     }
 
@@ -355,8 +406,8 @@ private:
     ObjectPool<IntrusiveOrderNode> pool_;
     LevelVector bids_{};
     LevelVector asks_{};
-    std::vector<IntrusiveOrderNode*> direct_lookup_;
-    std::unordered_map<OrderId, IntrusiveOrderNode*> sparse_lookup_{};
+    std::vector<LookupSlot> lookup_table_{};
+    std::size_t lookup_mask_{0U};
 };
 
 }  // namespace martingale

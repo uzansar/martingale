@@ -201,6 +201,10 @@ private:
             order.reject();
             return OrderExecutionResult{order, cmd_seq, 0U};
         }
+        if (order.type == OrderType::Limit && !target_book.has_capacity()) {
+            order.status = OrderStatus::Rejected;
+            return OrderExecutionResult{order, cmd_seq, 0U};
+        }
 
         const Side resting_side = opposite_side(order.side);
 
