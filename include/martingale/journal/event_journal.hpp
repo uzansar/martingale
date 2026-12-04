@@ -30,6 +30,8 @@ enum class JournalEventType : std::uint8_t {
     TradeExecuted = 5,
 };
 
+inline constexpr std::uint8_t kJournalFlagUserOrder{0x01U};
+
 /// Fixed-layout, trivially copyable record stored sequentially in EventJournal.
 struct alignas(kCacheLineSize) JournalRecord {
     SequenceNumber journal_sequence{0};
@@ -37,6 +39,7 @@ struct alignas(kCacheLineSize) JournalRecord {
     Timestamp timestamp{0};
     InstrumentId instrument_id{kInvalidInstrumentId};
     JournalEventType type{JournalEventType::SubmitOrder};
+    std::uint8_t flags{0U};
     Order order{};
     Trade trade{};
 
@@ -58,12 +61,13 @@ public:
         records_.push_back(rec);
     }
 
-    void record_submit_order(const Order& order) {
+    void record_submit_order(const Order& order, std::uint8_t flags = 0U) {
         JournalRecord rec{};
         rec.journal_sequence = next_journal_sequence_++;
         rec.timestamp = order.timestamp;
         rec.instrument_id = order.instrument_id;
         rec.type = JournalEventType::SubmitOrder;
+        rec.flags = flags;
         rec.order = order;
         records_.push_back(rec);
     }
@@ -114,8 +118,9 @@ public:
     }
 
     /// Convenience helper recording an incoming order command plus resulting accepted/trade events.
-    void record_submission(const Order& raw_order, const OrderResult& result) {
-        record_submit_order(raw_order);
+    void record_submission(const Order& raw_order, const OrderResult& result,
+                           std::uint8_t flags = 0U) {
+        record_submit_order(raw_order, flags);
         if (result.final_order.status != OrderStatus::Rejected) {
             record_order_accepted(result.final_order, result.sequence_number);
             for (const auto& trade : result.trades) {
@@ -127,8 +132,8 @@ public:
     /// Convenience helper recording an incoming order command plus resulting accepted/trade events
     /// from a buffer-reusing OrderExecutionResult.
     void record_submission(const Order& raw_order, const OrderExecutionResult& result,
-                           std::span<const Trade> trades) {
-        record_submit_order(raw_order);
+                           std::span<const Trade> trades, std::uint8_t flags = 0U) {
+        record_submit_order(raw_order, flags);
         if (result.final_order.status != OrderStatus::Rejected) {
             record_order_accepted(result.final_order, result.sequence_number);
             for (const auto& trade : trades) {

@@ -347,4 +347,41 @@ TEST(ExchangeDaemonTest, RegimeSwitchCancelsOrphanedBotOrdersWithoutTouchingUser
     EXPECT_EQ(daemon.engine().book().best_bid(), 9900);
 }
 
+TEST(ExchangeDaemonTest, WalRecoveryRestoresUserOrderTrackingAndEmitsPostRestartUserFill) {
+    const std::filesystem::path wal_path =
+        std::filesystem::temp_directory_path() /
+        ("martingale_user_wal_" + std::to_string(::getpid()) + ".jrn");
+    std::error_code ec;
+    std::filesystem::remove(wal_path, ec);
+
+    {
+        ExchangeDaemonConfig cfg;
+        cfg.wal_path = wal_path;
+        ExchangeDaemon d1(cfg);
+
+        const auto ack = d1.handle_command_line(
+            R"({"cmd":"submit_order","side":"BUY","order_type":"LIMIT","price":9950,"qty":40,"client_order_id":"survive-crash"})");
+        ASSERT_TRUE(contains_substr(ack, R"("status":"New")"));
+    }
+
+    {
+        ExchangeDaemonConfig cfg;
+        cfg.wal_path = wal_path;
+        ExchangeDaemon d2(cfg);
+        EXPECT_TRUE(d2.recovered_from_wal());
+
+        const auto track_ack = d2.handle_command_line(
+            R"({"cmd":"track_user_order","order_id":1,"client_order_id":"survive-crash"})");
+        ASSERT_TRUE(contains_substr(track_ack, R"("type":"ack","cmd":"track_user_order","order_id":1)"));
+
+        const auto fill_res = d2.handle_command_line(
+            R"({"cmd":"submit_order","side":"SELL","order_type":"LIMIT","price":9950,"qty":15,"client_order_id":"cross-after-restart"})");
+        EXPECT_TRUE(contains_substr(
+            fill_res,
+            R"("type":"user_fill","order_id":1,"client_order_id":"survive-crash","side":"Buy","price":9950,"qty":15,"remaining_qty":25)"));
+    }
+
+    std::filesystem::remove(wal_path, ec);
+}
+
 }  // namespace martingale::tests
