@@ -236,4 +236,19 @@ TEST(ObjectPoolAndFlatBookTest, FlatOpenAddressedLookupPastDefaultCapacityAndPoo
     EXPECT_TRUE(small_book.has_capacity());
 }
 
+TEST(ObjectPoolAndFlatBookTest, FlatOrderBookRejectsInvalidOrderIdAndInconsistentQuantities) {
+    FlatOrderBook book(1U, 16U);
+
+    EXPECT_THROW(
+        static_cast<void>(
+            book.add_order(Order(kInvalidOrderId, 1U, Side::Buy, OrderType::Limit, 10000, 10U, 1U))),
+        std::invalid_argument);
+
+    Order bad_qty(1U, 1U, Side::Buy, OrderType::Limit, 10000, 10U, 2U);
+    bad_qty.remaining_quantity = 20U;
+    EXPECT_THROW(static_cast<void>(book.add_order(bad_qty)), std::invalid_argument);
+
+    EXPECT_EQ(book.active_order_count(), 0U);
+}
+
 }  // namespace martingale::tests

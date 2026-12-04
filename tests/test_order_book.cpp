@@ -171,4 +171,19 @@ TEST(OrderBookTest, Level2DepthSnapshotOrderingAndTruncation) {
     EXPECT_EQ(top_asks[2], (DepthLevel{10070, 45U, 1U}));
 }
 
+TEST(OrderBookTest, RejectsInvalidOrderIdAndInconsistentQuantities) {
+    OrderBook book(1U);
+
+    EXPECT_THROW(
+        static_cast<void>(
+            book.add_order(Order(kInvalidOrderId, 1U, Side::Buy, OrderType::Limit, 10000, 10U, 1U))),
+        std::invalid_argument);
+
+    Order bad_qty(1U, 1U, Side::Buy, OrderType::Limit, 10000, 10U, 2U);
+    bad_qty.remaining_quantity = 20U;
+    EXPECT_THROW(static_cast<void>(book.add_order(bad_qty)), std::invalid_argument);
+
+    EXPECT_TRUE(book.empty());
+}
+
 }  // namespace martingale::tests

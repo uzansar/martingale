@@ -127,6 +127,8 @@ public:
             handle_submit_order(*parsed, out);
         } else if (*cmd == "cancel_order") {
             handle_cancel_order(*parsed, out);
+        } else if (*cmd == "track_user_order") {
+            handle_track_user_order(*parsed, out);
         } else if (*cmd == "set_regime") {
             handle_set_regime(*parsed, out);
         } else if (*cmd == "snapshot") {
@@ -316,6 +318,13 @@ private:
         current_time_ = std::max(current_time_, max_ts);
 
         const auto& book = engine_->book(config_.instrument_id);
+        for (const auto& rec : loaded.records()) {
+            if (rec.type == JournalEventType::SubmitOrder &&
+                (rec.flags & kJournalFlagUserOrder) != 0U &&
+                book.find_order(rec.order.id) != nullptr) {
+                user_order_ids_.insert(rec.order.id);
+            }
+        }
         if (const auto mid = book.mid_price_ticks(); mid.has_value()) {
             reference_mid_ = *mid;
         }
@@ -490,7 +499,7 @@ private:
             return;
         }
 
-        journal_.record_submission(order, gw_res.engine_result, trade_buf_);
+        journal_.record_submission(order, gw_res.engine_result, trade_buf_, kJournalFlagUserOrder);
         persist_wal();
 
         if (!client_id.empty()) {
@@ -547,6 +556,28 @@ private:
 
         out.push_back(format_ack("cancel_order", oid, resolved_cid, "Cancelled", cancel_seq));
         out.push_back(format_book_snapshot());
+    }
+
+    void handle_track_user_order(const JsonObject& obj, std::vector<std::string>& out) {
+        const std::string client_id{obj.get_string("client_order_id").value_or("")};
+        const auto oid_opt = obj.get_u64("order_id");
+        if (!oid_opt.has_value() || *oid_opt == kInvalidOrderId) {
+            out.push_back(format_reject("track_user_order", 0U, client_id, "InvalidOrderId"));
+            return;
+        }
+        const OrderId oid = *oid_opt;
+        const Order* active = engine_->book(config_.instrument_id).find_order(oid);
+        if (active == nullptr) {
+            out.push_back(format_reject("track_user_order", oid, client_id, "OrderNotFound"));
+            return;
+        }
+        user_order_ids_.insert(oid);
+        if (!client_id.empty()) {
+            client_order_ids_.insert_or_assign(oid, client_id);
+        }
+        out.push_back(format_ack("track_user_order", oid, client_id,
+                                 to_string_view(active->status),
+                                 engine_->next_sequence_number() - 1U));
     }
 
     void handle_set_regime(const JsonObject& obj, std::vector<std::string>& out) {
