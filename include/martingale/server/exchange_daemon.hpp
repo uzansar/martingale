@@ -351,6 +351,19 @@ private:
     }
 
     void rebuild_agents_for_regime(MarketRegime target_regime) {
+        bool wal_dirty = false;
+        for (const auto& [oid, owner_idx] : bot_order_owners_) {
+            static_cast<void>(owner_idx);
+            const auto gw_cancel = gateway_->validate_and_cancel(config_.instrument_id, oid);
+            if (gw_cancel.accepted && gw_cancel.cancelled_order.has_value()) {
+                journal_.record_cancellation(config_.instrument_id, oid, gw_cancel.cancelled_order,
+                                             engine_->next_sequence_number() - 1U, current_time_);
+                wal_dirty = true;
+            }
+        }
+        if (wal_dirty) {
+            persist_wal();
+        }
         agents_.clear();
         bot_order_owners_.clear();
 

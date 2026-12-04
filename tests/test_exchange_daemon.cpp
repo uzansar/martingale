@@ -328,4 +328,23 @@ TEST(ExchangeDaemonTest, MultiFillSweepEmitsAllUserFillsWithRunningRemainingQty)
     EXPECT_TRUE(daemon.engine().book().empty());
 }
 
+TEST(ExchangeDaemonTest, RegimeSwitchCancelsOrphanedBotOrdersWithoutTouchingUserOrders) {
+    ExchangeDaemon daemon;
+
+    static_cast<void>(daemon.handle_command_line(R"({"cmd":"tick"})"));
+    ASSERT_GT(daemon.engine().book().active_order_count(), 0U);
+
+    // Submit a resting user order far below the market so it is not filled by bots
+    const auto user_ack = daemon.handle_command_line(
+        R"({"cmd":"submit_order","side":"BUY","order_type":"LIMIT","price":9900,"qty":25,"client_order_id":"keep-me"})");
+    ASSERT_TRUE(contains_substr(user_ack, R"("status":"New")"));
+
+    static_cast<void>(daemon.handle_command_line(R"({"cmd":"set_regime","regime":"flash_crash"})"));
+    static_cast<void>(
+        daemon.handle_command_line(R"({"cmd":"set_regime","regime":"liquidity_drought"})"));
+
+    EXPECT_EQ(daemon.engine().book().active_order_count(), 1U);
+    EXPECT_EQ(daemon.engine().book().best_bid(), 9900);
+}
+
 }  // namespace martingale::tests
