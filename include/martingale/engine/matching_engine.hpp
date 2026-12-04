@@ -130,7 +130,7 @@ public:
 
         const auto book_it = extra_books_.find(order.instrument_id);
         if (book_it == extra_books_.end()) {
-            order.reject();
+            order.status = OrderStatus::Rejected;
             return OrderExecutionResult{order, cmd_seq, 0U};
         }
         return process_order_on_book(order, book_it->second, false, cmd_seq, trades_out);
@@ -198,7 +198,7 @@ private:
                                                              SequenceNumber cmd_seq,
                                                              std::vector<Trade>& trades_out) {
         if (!is_valid_new_order(order)) {
-            order.reject();
+            order.status = OrderStatus::Rejected;
             return OrderExecutionResult{order, cmd_seq, 0U};
         }
         if (order.type == OrderType::Limit && !target_book.has_capacity()) {

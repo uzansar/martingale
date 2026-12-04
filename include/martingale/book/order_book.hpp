@@ -99,6 +99,9 @@ public:
     /// Inserts an active limit order into the book.
     /// Returns false if OrderId already exists; throws std::invalid_argument on invalid fields.
     [[nodiscard]] bool add_order(const Order& order) {
+        if (order.id == kInvalidOrderId) {
+            throw std::invalid_argument("OrderId must be non-zero");
+        }
         if (order.instrument_id != instrument_id_) {
             throw std::invalid_argument("Order instrument_id does not match OrderBook");
         }
@@ -108,7 +111,8 @@ public:
         if (order.price <= 0) {
             throw std::invalid_argument("Limit order price must be positive");
         }
-        if (!is_valid_side(order.side) || !order.is_active() || order.remaining_quantity == 0U) {
+        if (!is_valid_side(order.side) || !order.is_active() || order.remaining_quantity == 0U ||
+            order.remaining_quantity > order.initial_quantity) {
             throw std::invalid_argument("Invalid or inactive order");
         }
         if (order_lookup_.contains(order.id)) {

@@ -119,9 +119,9 @@ public:
                 false, reason, OrderExecutionResult{order, 0U, 0U}};
         }
 
+        const OrderExecutionResult exec = engine_.submit_order(order, trades_out);
         ++accepted_order_count_;
-        return GatewayExecutionResult{
-            true, RejectReason::None, engine_.submit_order(order, trades_out)};
+        return GatewayExecutionResult{true, RejectReason::None, exec};
     }
 
     /// Validates an incoming order and forwards valid commands to the matching engine.

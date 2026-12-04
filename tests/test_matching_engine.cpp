@@ -105,9 +105,10 @@ TEST(MatchingEngineTest, StrictFifoPriorityWithinSinglePriceLevel) {
 
     EXPECT_EQ(buy_res.final_order.status, OrderStatus::Filled);
     EXPECT_EQ(engine.book().active_order_count(), 1U);
-    ASSERT_NE(engine.book().find_order(3U), nullptr);
-    EXPECT_EQ(engine.book().find_order(3U)->remaining_quantity, 50U);
-    EXPECT_EQ(engine.book().find_order(3U)->status, OrderStatus::PartiallyFilled);
+    const Order* const resting = engine.book().find_order(3U);
+    ASSERT_NE(resting, nullptr);
+    EXPECT_EQ(resting->remaining_quantity, 50U);
+    EXPECT_EQ(resting->status, OrderStatus::PartiallyFilled);
 }
 
 TEST(MatchingEngineTest, MultiLevelPriceSweepAndRemainderResting) {
@@ -480,6 +481,47 @@ TEST(MatchingEngineTest, UnretainedTradeHistoryBoundsMemoryAndTracksTotalCount) 
     engine.clear_trades();
     EXPECT_TRUE(engine.trades().empty());
     EXPECT_EQ(engine.total_trade_count(), 3U);
+}
+
+template <typename EngineType>
+void verify_non_new_status_rejection() {
+    EngineType engine(1U);
+    ASSERT_EQ(engine.submit_order(Order(1U, 1U, Side::Sell, OrderType::Limit, 10050, 50U, 10U))
+                  .final_order.status,
+              OrderStatus::New);
+
+    const OrderStatus bad_statuses[] = {
+        OrderStatus::Cancelled,
+        OrderStatus::Filled,
+        OrderStatus::PartiallyFilled,
+        OrderStatus::Rejected,
+    };
+
+    OrderId next_id = 10U;
+    for (const OrderStatus bad_status : bad_statuses) {
+        Order registered_order(next_id++, 1U, Side::Buy, OrderType::Limit, 10050, 10U, 20U);
+        registered_order.status = bad_status;
+        OrderResult res_reg{};
+        EXPECT_NO_THROW(res_reg = engine.submit_order(registered_order));
+        EXPECT_EQ(res_reg.final_order.status, OrderStatus::Rejected);
+        EXPECT_TRUE(res_reg.trades.empty());
+
+        Order unknown_inst_order(next_id++, 99U, Side::Buy, OrderType::Limit, 10050, 10U, 21U);
+        unknown_inst_order.status = bad_status;
+        OrderResult res_unk{};
+        EXPECT_NO_THROW(res_unk = engine.submit_order(unknown_inst_order));
+        EXPECT_EQ(res_unk.final_order.status, OrderStatus::Rejected);
+        EXPECT_TRUE(res_unk.trades.empty());
+    }
+
+    EXPECT_EQ(engine.book().active_order_count(), 1U);
+    EXPECT_EQ(engine.book().best_ask_quantity(), 50U);
+    EXPECT_TRUE(engine.trades().empty());
+}
+
+TEST(MatchingEngineTest, RejectsNonNewStatusOrdersWithoutThrowing) {
+    verify_non_new_status_rejection<MatchingEngine>();
+    verify_non_new_status_rejection<FastMatchingEngine>();
 }
 
 }  // namespace martingale::tests

@@ -1,7 +1,11 @@
 #ifndef MARTINGALE_PERFORMANCE_OBJECT_POOL_HPP
 #define MARTINGALE_PERFORMANCE_OBJECT_POOL_HPP
 
+#include <algorithm>
+#include <cassert>
 #include <cstddef>
+#include <cstdint>
+#include <functional>
 #include <new>
 #include <stdexcept>
 #include <utility>
@@ -14,7 +18,13 @@ namespace martingale {
 template <typename T>
 class ObjectPool {
 public:
-    explicit ObjectPool(std::size_t capacity) : storage_(capacity) {
+    explicit ObjectPool(std::size_t capacity)
+        : storage_(capacity)
+#ifndef NDEBUG
+          ,
+          debug_in_use_(capacity, 0U)
+#endif
+    {
         if (capacity == 0U) {
             throw std::invalid_argument("ObjectPool capacity must be positive");
         }
@@ -41,6 +51,11 @@ public:
             throw std::bad_alloc();
         }
 
+#ifndef NDEBUG
+        const std::size_t idx = static_cast<std::size_t>(slot - storage_.data());
+        assert(debug_in_use_[idx] == 0U);
+        debug_in_use_[idx] = 1U;
+#endif
         *slot = T(std::forward<Args>(args)...);
         ++active_count_;
         return slot;
@@ -51,6 +66,18 @@ public:
         if (ptr == nullptr) {
             return;
         }
+#ifndef NDEBUG
+        const T* const base = storage_.data();
+        const T* const end = base + high_water_mark_;
+        assert(std::greater_equal<const T*>{}(ptr, base) && std::less<const T*>{}(ptr, end));
+        assert((reinterpret_cast<std::uintptr_t>(ptr) - reinterpret_cast<std::uintptr_t>(base)) %
+                   sizeof(T) ==
+               0U);
+        assert(active_count_ > 0U);
+        const std::size_t idx = static_cast<std::size_t>(ptr - base);
+        assert(debug_in_use_[idx] == 1U);
+        debug_in_use_[idx] = 0U;
+#endif
         free_list_.push_back(ptr);
         --active_count_;
     }
@@ -60,6 +87,9 @@ public:
         free_list_.clear();
         high_water_mark_ = 0U;
         active_count_ = 0U;
+#ifndef NDEBUG
+        std::fill(debug_in_use_.begin(), debug_in_use_.end(), std::uint8_t{0});
+#endif
     }
 
     [[nodiscard]] std::size_t capacity() const noexcept { return storage_.size(); }
@@ -73,6 +103,9 @@ private:
     std::vector<T*> free_list_{};
     std::size_t high_water_mark_{0};
     std::size_t active_count_{0};
+#ifndef NDEBUG
+    std::vector<std::uint8_t> debug_in_use_{};
+#endif
 };
 
 }  // namespace martingale
