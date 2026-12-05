@@ -173,38 +173,35 @@ public:
         return static_cast<double>(notional_sum / static_cast<long double>(volume_sum));
     }
 
-    /// Computes sample standard deviation of log returns ln(P_t / P_{t-1}) for a price series.
+    /// Computes sample standard deviation of log returns ln(P_t / P_{t-1}) for a price series
+    /// in O(1) auxiliary memory using Welford's single-pass algorithm.
     /// Returns 0.0 when fewer than two consecutive valid returns exist.
     [[nodiscard]] static double compute_realized_volatility(
         std::span<const double> prices) noexcept {
-        std::vector<double> returns;
         if (prices.size() < 3U) {
             return 0.0;
         }
-        returns.reserve(prices.size() - 1U);
+
+        std::size_t count = 0U;
+        double mean = 0.0;
+        double m2 = 0.0;
 
         for (std::size_t i = 1U; i < prices.size(); ++i) {
             if (prices[i - 1U] > 0.0 && prices[i] > 0.0) {
-                returns.push_back(std::log(prices[i] / prices[i - 1U]));
+                const double r = std::log(prices[i] / prices[i - 1U]);
+                ++count;
+                const double delta = r - mean;
+                mean += delta / static_cast<double>(count);
+                const double delta2 = r - mean;
+                m2 += delta * delta2;
             }
         }
-        if (returns.size() < 2U) {
+        if (count < 2U) {
             return 0.0;
         }
 
-        double mean = 0.0;
-        for (const double r : returns) {
-            mean += r;
-        }
-        mean /= static_cast<double>(returns.size());
-
-        double sq_diff_sum = 0.0;
-        for (const double r : returns) {
-            const double diff = r - mean;
-            sq_diff_sum += diff * diff;
-        }
-        const double variance = sq_diff_sum / static_cast<double>(returns.size() - 1U);
-        return std::sqrt(variance);
+        const double variance = m2 / static_cast<double>(count - 1U);
+        return std::sqrt(std::max(0.0, variance));
     }
 
     /// Computes realized volatility in basis points from a price series.
@@ -213,20 +210,53 @@ public:
         return compute_realized_volatility(prices) * 10000.0;
     }
 
-    /// Computes realized volatility in basis points from step-by-step mid-price observations.
+    /// Computes realized volatility in basis points from step-by-step mid-price observations
+    /// in O(1) auxiliary memory using Welford's single-pass algorithm.
     [[nodiscard]] static double compute_realized_volatility_bps(
-        std::span<const SimulationStepRecord> steps) {
-        std::vector<double> mids;
-        mids.reserve(steps.size());
-        for (const auto& step : steps) {
-            const auto bbo_mid = mid_price(extract_price(step.best_bid), extract_price(step.best_ask));
-            if (bbo_mid.has_value()) {
-                mids.push_back(*bbo_mid);
-            } else if (step.reference_mid_price > 0 && step.reference_mid_price != kInvalidPrice) {
-                mids.push_back(static_cast<double>(step.reference_mid_price));
-            }
+        std::span<const SimulationStepRecord> steps) noexcept {
+        if (steps.size() < 3U) {
+            return 0.0;
         }
-        return compute_realized_volatility_bps(mids);
+
+        std::size_t count = 0U;
+        double mean = 0.0;
+        double m2 = 0.0;
+        double prev_mid = 0.0;
+        bool has_prev = false;
+
+        for (const auto& step : steps) {
+            const auto bbo_mid =
+                mid_price(extract_price(step.best_bid), extract_price(step.best_ask));
+            double cur_mid = 0.0;
+            bool has_cur = false;
+            if (bbo_mid.has_value()) {
+                cur_mid = *bbo_mid;
+                has_cur = true;
+            } else if (step.reference_mid_price > 0 && step.reference_mid_price != kInvalidPrice) {
+                cur_mid = static_cast<double>(step.reference_mid_price);
+                has_cur = true;
+            }
+            if (!has_cur) {
+                continue;
+            }
+
+            if (has_prev && prev_mid > 0.0 && cur_mid > 0.0) {
+                const double r = std::log(cur_mid / prev_mid);
+                ++count;
+                const double delta = r - mean;
+                mean += delta / static_cast<double>(count);
+                const double delta2 = r - mean;
+                m2 += delta * delta2;
+            }
+            prev_mid = cur_mid;
+            has_prev = true;
+        }
+        if (count < 2U) {
+            return 0.0;
+        }
+
+        const double variance = m2 / static_cast<double>(count - 1U);
+        return std::sqrt(std::max(0.0, variance)) * 10000.0;
     }
 
     /// Computes trade arrival rate, volume rate, and aggressive order flow imbalance.
@@ -406,6 +436,9 @@ public:
                     ? (result.step_records[1].timestamp - result.step_records[0].timestamp)
                     : 0ULL;
             window_end = last_ts + step_dt;
+        } else if (result.step_records.size() == 1U && result.step_records.front().timestamp > 0ULL) {
+            window_start = 0ULL;
+            window_end = result.step_records.front().timestamp;
         }
         summary.trade_intensity = compute_trade_intensity(result.trades, window_start, window_end);
 

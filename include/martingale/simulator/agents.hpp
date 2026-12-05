@@ -9,6 +9,7 @@
 #include <deque>
 #include <optional>
 #include <random>
+#include <stdexcept>
 #include <vector>
 
 namespace martingale {
@@ -109,6 +110,9 @@ class MarketMakerAgent final : public TradingAgent {
 public:
     MarketMakerAgent(std::size_t agent_index, MarketMakerConfig cfg = {})
         : TradingAgent(agent_index, AgentType::MarketMaker), cfg_(cfg) {
+        if (cfg_.half_spread_ticks <= 0) {
+            throw std::invalid_argument("MarketMakerConfig::half_spread_ticks must be positive");
+        }
         active_order_ids_.reserve(cfg_.num_levels * 2U);
     }
 
@@ -160,10 +164,20 @@ struct RandomTraderConfig {
 class RandomTraderAgent final : public TradingAgent {
 public:
     RandomTraderAgent(std::size_t agent_index, RandomTraderConfig cfg = {})
-        : TradingAgent(agent_index, AgentType::RandomTrader), cfg_(cfg), rng_(cfg.seed) {}
+        : TradingAgent(agent_index, AgentType::RandomTrader), cfg_(cfg), rng_(cfg.seed) {
+        if (cfg_.min_quantity == 0U || cfg_.min_quantity > cfg_.max_quantity) {
+            throw std::invalid_argument(
+                "RandomTraderConfig quantity bounds must satisfy 0 < min_quantity <= max_quantity");
+        }
+        if (cfg_.max_price_offset_ticks < 0) {
+            throw std::invalid_argument(
+                "RandomTraderConfig::max_price_offset_ticks must be non-negative");
+        }
+    }
 
     void on_step(const SimulationContext& ctx, OrderSubmissionSink& sink) override {
-        if (recent_resting_ids_.size() >= cfg_.max_resting_orders) {
+        if (cfg_.max_resting_orders > 0U &&
+            recent_resting_ids_.size() >= cfg_.max_resting_orders) {
             sink.cancel(metrics_.agent_index, recent_resting_ids_.front());
             recent_resting_ids_.pop_front();
         }
@@ -187,7 +201,9 @@ public:
                 : ctx.reference_mid_price;
         const Price limit_price = std::max<Price>(1, center + offset_dist(rng_));
         const OrderId oid = sink.submit_limit(metrics_.agent_index, side, limit_price, qty);
-        recent_resting_ids_.push_back(oid);
+        if (cfg_.max_resting_orders > 0U) {
+            recent_resting_ids_.push_back(oid);
+        }
     }
 
 private:
@@ -215,13 +231,14 @@ public:
                 ? (*ctx.best_bid + (*ctx.best_ask - *ctx.best_bid) / 2)
                 : ctx.reference_mid_price;
         price_history_.push_back(observed_mid);
-
+        if (price_history_.size() > cfg_.lookback_window + 1U) {
+            price_history_.pop_front();
+        }
         if (price_history_.size() <= cfg_.lookback_window) {
             return;
         }
 
-        const Price past_mid =
-            price_history_[price_history_.size() - 1U - cfg_.lookback_window];
+        const Price past_mid = price_history_.front();
         const Price delta = observed_mid - past_mid;
 
         if (delta >= cfg_.breakout_threshold_ticks) {
@@ -235,7 +252,7 @@ public:
 
 private:
     MomentumTraderConfig cfg_;
-    std::vector<Price> price_history_{};
+    std::deque<Price> price_history_{};
 };
 
 /// Configuration parameters for InstitutionalTraderAgent (TWAP child-slice execution).
@@ -251,7 +268,12 @@ struct InstitutionalTraderConfig {
 class InstitutionalTraderAgent final : public TradingAgent {
 public:
     InstitutionalTraderAgent(std::size_t agent_index, InstitutionalTraderConfig cfg = {})
-        : TradingAgent(agent_index, AgentType::InstitutionalTrader), cfg_(cfg) {}
+        : TradingAgent(agent_index, AgentType::InstitutionalTrader), cfg_(cfg) {
+        if (cfg_.execution_interval_steps == 0U) {
+            throw std::invalid_argument(
+                "InstitutionalTraderConfig::execution_interval_steps must be positive");
+        }
+    }
 
     void on_step(const SimulationContext& ctx, OrderSubmissionSink& sink) override {
         if (ctx.step_index < cfg_.start_step ||

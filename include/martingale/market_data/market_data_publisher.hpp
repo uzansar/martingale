@@ -117,16 +117,21 @@ public:
     [[nodiscard]] OrderBookSnapshot capture_snapshot(const BookType& book, std::size_t max_levels,
                                                      Timestamp ts) {
         const InstrumentId inst = book.instrument_id();
-        emit_event(MarketDataEvent{0U, ts, inst, MarketDataEventType::BookSnapshot, Order{},
-                                   Trade{}, BboQuote{}});
+        const SequenceNumber seq = emit_event(MarketDataEvent{
+            0U, ts, inst, MarketDataEventType::BookSnapshot, Order{}, Trade{}, BboQuote{}});
         return OrderBookSnapshot{
             .instrument_id = inst,
             .timestamp = ts,
-            .md_sequence = events_.back().md_sequence,
+            .md_sequence = seq,
             .bids = book.get_depth(Side::Buy, max_levels),
             .asks = book.get_depth(Side::Sell, max_levels),
         };
     }
+
+    /// Controls whether emitted events are retained in the in-memory events() vector.
+    void set_retain_events(bool retain) noexcept { retain_events_ = retain; }
+
+    [[nodiscard]] bool retain_events() const noexcept { return retain_events_; }
 
     [[nodiscard]] const std::vector<MarketDataEvent>& events() const noexcept { return events_; }
 
@@ -139,12 +144,16 @@ public:
     }
 
 private:
-    void emit_event(MarketDataEvent&& event) {
-        event.md_sequence = next_sequence_++;
-        events_.push_back(std::move(event));
+    SequenceNumber emit_event(MarketDataEvent&& event) {
+        const SequenceNumber seq = next_sequence_++;
+        event.md_sequence = seq;
         if (callback_) {
-            callback_(events_.back());
+            callback_(event);
         }
+        if (retain_events_) {
+            events_.push_back(std::move(event));
+        }
+        return seq;
     }
 
     template <OrderBookLike BookType>
@@ -167,6 +176,7 @@ private:
     }
 
     EventCallback callback_{};
+    bool retain_events_{true};
     std::vector<MarketDataEvent> events_{};
     std::unordered_map<InstrumentId, BboQuote> last_bbo_{};
     SequenceNumber next_sequence_{1};

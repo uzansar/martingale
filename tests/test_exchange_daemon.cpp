@@ -347,4 +347,101 @@ TEST(ExchangeDaemonTest, RegimeSwitchCancelsOrphanedBotOrdersWithoutTouchingUser
     EXPECT_EQ(daemon.engine().book().best_bid(), 9900);
 }
 
+TEST(ExchangeDaemonTest, WalRecoveryRestoresUserOrderTrackingAndEmitsPostRestartUserFill) {
+    const std::filesystem::path wal_path =
+        std::filesystem::temp_directory_path() /
+        ("martingale_user_wal_" + std::to_string(::getpid()) + ".jrn");
+    std::error_code ec;
+    std::filesystem::remove(wal_path, ec);
+
+    {
+        ExchangeDaemonConfig cfg;
+        cfg.wal_path = wal_path;
+        ExchangeDaemon d1(cfg);
+
+        const auto ack = d1.handle_command_line(
+            R"({"cmd":"submit_order","side":"BUY","order_type":"LIMIT","price":9950,"qty":40,"client_order_id":"survive-crash"})");
+        ASSERT_TRUE(contains_substr(ack, R"("status":"New")"));
+    }
+
+    {
+        ExchangeDaemonConfig cfg;
+        cfg.wal_path = wal_path;
+        ExchangeDaemon d2(cfg);
+        EXPECT_TRUE(d2.recovered_from_wal());
+
+        const auto track_ack = d2.handle_command_line(
+            R"({"cmd":"track_user_order","order_id":1,"client_order_id":"survive-crash"})");
+        ASSERT_TRUE(contains_substr(track_ack, R"("type":"ack","cmd":"track_user_order","order_id":1)"));
+
+        const auto fill_res = d2.handle_command_line(
+            R"({"cmd":"submit_order","side":"SELL","order_type":"LIMIT","price":9950,"qty":15,"client_order_id":"cross-after-restart"})");
+        EXPECT_TRUE(contains_substr(
+            fill_res,
+            R"("type":"user_fill","order_id":1,"client_order_id":"survive-crash","side":"Buy","price":9950,"qty":15,"remaining_qty":25)"));
+    }
+
+    std::filesystem::remove(wal_path, ec);
+}
+
+TEST(ExchangeDaemonTest, JsonEscapingHandlesAllControlCharacters) {
+    ExchangeDaemon daemon;
+    std::string cmd =
+        "{\"cmd\":\"submit_order\",\"side\":\"BUY\",\"order_type\":\"LIMIT\","
+        "\"price\":10000,\"qty\":10,\"client_order_id\":\"id";
+    cmd.push_back('\x01');
+    cmd.push_back('\x1f');
+    cmd.push_back('\b');
+    cmd.push_back('\f');
+    cmd.append("\\t\"}");
+
+    const auto lines = daemon.handle_command_line(cmd);
+    ASSERT_FALSE(lines.empty());
+    EXPECT_TRUE(contains_substr(lines, R"("client_order_id":"id\u0001\u001f\b\f\t")"));
+    for (const auto& line : lines) {
+        for (const char ch : line) {
+            EXPECT_GE(static_cast<unsigned char>(ch), 0x20U);
+        }
+    }
+}
+
+TEST(ExchangeDaemonTest, SubprocessRejectsOversizedNdjsonLineAndStaysResponsive) {
+    const std::filesystem::path wal_path =
+        std::filesystem::temp_directory_path() /
+        ("martingale_oversize_wal_" + std::to_string(::getpid()) + ".jrn");
+    std::error_code ec;
+    std::filesystem::remove(wal_path, ec);
+
+    ChildProcess proc = spawn_server(wal_path);
+    ASSERT_GT(proc.pid, 0);
+
+    // Consume initial book_snapshot + stats lines
+    ASSERT_NE(read_line_with_timeout(proc).find("\"type\":\"book_snapshot\""), std::string::npos);
+    ASSERT_NE(read_line_with_timeout(proc).find("\"type\":\"stats\""), std::string::npos);
+
+    const std::string payload =
+        std::string(70U * 1024U, 'x') + "\n{\"cmd\":\"snapshot\"}\n";
+    std::size_t written = 0U;
+    while (written < payload.size()) {
+        const ssize_t n =
+            ::write(proc.stdin_fd, payload.data() + written, payload.size() - written);
+        if (n > 0) {
+            written += static_cast<std::size_t>(n);
+        } else if (n < 0 && errno == EINTR) {
+            continue;
+        } else {
+            FAIL() << "write() to martingale_server stdin failed";
+            break;
+        }
+    }
+
+    const std::string reject_line = read_line_with_timeout(proc);
+    const std::string snap_line = read_line_with_timeout(proc);
+    close_and_reap(proc, false);
+    std::filesystem::remove(wal_path, ec);
+
+    EXPECT_NE(reject_line.find("\"reason\":\"LineTooLong\""), std::string::npos);
+    EXPECT_NE(snap_line.find("\"type\":\"book_snapshot\""), std::string::npos);
+}
+
 }  // namespace martingale::tests

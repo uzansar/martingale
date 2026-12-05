@@ -1,10 +1,16 @@
 #include <gtest/gtest.h>
 #include <martingale/engine/matching_engine.hpp>
+#include <martingale/gateway/order_gateway.hpp>
 #include <martingale/journal/event_journal.hpp>
 #include <martingale/market_data/market_data_publisher.hpp>
 
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <limits>
 #include <sstream>
 #include <stdexcept>
+#include <string>
 #include <type_traits>
 #include <vector>
 
@@ -246,6 +252,182 @@ TEST(JournalAndMarketDataTest, AppendOnlyWalRoundTripAndPartialTailTolerance) {
     EXPECT_EQ(replay_status.trades_replayed, 1U);
     EXPECT_EQ(replayed_engine.book().best_ask(), 10050);
     EXPECT_EQ(replayed_engine.book().best_ask_quantity(), 60U);
+}
+
+TEST(JournalAndMarketDataTest, EventJournalLoadRejectsCorruptedHeaderCountAndInvalidEnums) {
+    const auto make_header = [](std::uint64_t count) {
+        std::string raw("MTGLJRN1", 8U);
+        raw.append(reinterpret_cast<const char*>(&count), sizeof(count));
+        return raw;
+    };
+
+    // Count exceeding kMaxRecordCount and near-UINT64_MAX must throw instead of OOMing.
+    for (const std::uint64_t bad_count :
+         {EventJournal::kMaxRecordCount + 1U, std::numeric_limits<std::uint64_t>::max() - 1U}) {
+        std::stringstream ss(make_header(bad_count), std::ios::in | std::ios::binary);
+        EXPECT_THROW(static_cast<void>(EventJournal::load_from_stream(ss)), std::runtime_error);
+    }
+
+    // Truncated stream (count = 5 with only 1 record of payload) must throw.
+    {
+        std::string raw = make_header(5U);
+        JournalRecord rec{};
+        rec.journal_sequence = 1U;
+        rec.type = JournalEventType::RegisterInstrument;
+        rec.instrument_id = 2U;
+        raw.append(reinterpret_cast<const char*>(&rec), sizeof(rec));
+        std::stringstream ss(raw, std::ios::in | std::ios::binary);
+        EXPECT_THROW(static_cast<void>(EventJournal::load_from_stream(ss)), std::runtime_error);
+    }
+
+    // Invalid JournalEventType (99) must throw in both counted and append-only streams.
+    {
+        JournalRecord bad_type{};
+        bad_type.journal_sequence = 1U;
+        bad_type.type = static_cast<JournalEventType>(99U);
+
+        std::string counted = make_header(1U);
+        counted.append(reinterpret_cast<const char*>(&bad_type), sizeof(bad_type));
+        std::stringstream ss_counted(counted, std::ios::in | std::ios::binary);
+        EXPECT_THROW(static_cast<void>(EventJournal::load_from_stream(ss_counted)),
+                     std::runtime_error);
+
+        std::string append = make_header(EventJournal::kAppendOnlySentinelCount);
+        append.append(reinterpret_cast<const char*>(&bad_type), sizeof(bad_type));
+        std::stringstream ss_append(append, std::ios::in | std::ios::binary);
+        EXPECT_THROW(static_cast<void>(EventJournal::load_from_stream(ss_append)),
+                     std::runtime_error);
+    }
+
+    // Invalid OrderStatus (99) in OrderAccepted must throw.
+    {
+        JournalRecord bad_status{};
+        bad_status.journal_sequence = 1U;
+        bad_status.type = JournalEventType::OrderAccepted;
+        bad_status.order = Order(1U, 1U, Side::Buy, OrderType::Limit, 10000, 10U, 1U);
+        bad_status.order.status = static_cast<OrderStatus>(99U);
+
+        std::string raw = make_header(1U);
+        raw.append(reinterpret_cast<const char*>(&bad_status), sizeof(bad_status));
+        std::stringstream ss(raw, std::ios::in | std::ios::binary);
+        EXPECT_THROW(static_cast<void>(EventJournal::load_from_stream(ss)), std::runtime_error);
+    }
+}
+
+TEST(JournalAndMarketDataTest, EventJournalSerializationZeroesPaddingBytes) {
+    // Dirty the stack representation of an Order with 0xAB before populating fields.
+    Order dirty_order;
+    std::memset(static_cast<void*>(&dirty_order), 0xAB, sizeof(dirty_order));
+    dirty_order.id = 1U;
+    dirty_order.price = 10000;
+    dirty_order.initial_quantity = 25U;
+    dirty_order.remaining_quantity = 25U;
+    dirty_order.timestamp = 100U;
+    dirty_order.instrument_id = 1U;
+    dirty_order.side = Side::Buy;
+    dirty_order.type = OrderType::Limit;
+    dirty_order.status = OrderStatus::New;
+
+    EventJournal journal;
+    journal.record_submit_order(dirty_order);
+
+    const auto check_zero_padding = [](const std::string& bytes, std::size_t header_bytes) {
+        ASSERT_EQ(bytes.size(), header_bytes + sizeof(JournalRecord));
+        const char* const rec_bytes = bytes.data() + header_bytes;
+        const std::size_t order_off = offsetof(JournalRecord, order);
+        const std::size_t flags_end = offsetof(JournalRecord, flags) + sizeof(std::uint8_t);
+        for (std::size_t i = flags_end; i < order_off; ++i) {
+            EXPECT_EQ(static_cast<unsigned char>(rec_bytes[i]), 0U);
+        }
+        const std::size_t order_end = order_off + sizeof(Order);
+        const std::size_t trade_off = offsetof(JournalRecord, trade);
+        for (std::size_t i = order_end; i < trade_off; ++i) {
+            EXPECT_EQ(static_cast<unsigned char>(rec_bytes[i]), 0U);
+        }
+        const std::size_t status_end =
+            order_off + offsetof(Order, status) + sizeof(OrderStatus);
+        for (std::size_t i = status_end; i < order_end; ++i) {
+            EXPECT_EQ(static_cast<unsigned char>(rec_bytes[i]), 0U);
+        }
+    };
+
+    std::stringstream counted_ss(std::ios::in | std::ios::out | std::ios::binary);
+    journal.save_to_stream(counted_ss);
+    check_zero_padding(counted_ss.str(), 16U);
+
+    std::stringstream append_ss(std::ios::in | std::ios::out | std::ios::binary);
+    EventJournal::write_append_header(append_ss);
+    static_cast<void>(journal.append_records_to_stream(append_ss, 0U));
+    check_zero_padding(append_ss.str(), 16U);
+}
+
+TEST(JournalAndMarketDataTest, ReplayEngineDetectsTruncatedTradesMissingEventsAndSkipsGatewayRejects) {
+    // 1. Missing OrderAccepted
+    {
+        EventJournal j;
+        j.record_submit_order(Order(1U, 1U, Side::Buy, OrderType::Limit, 10000, 10U, 1U));
+        MatchingEngine replay_eng(1U);
+        const auto res = ReplayEngine::replay_into(j, replay_eng);
+        EXPECT_FALSE(res.matches_recorded_events);
+    }
+
+    // 2. Truncated 2nd TradeExecuted from a 2-fill sweep
+    {
+        MatchingEngine live(1U);
+        EventJournal j;
+        const Order s1(1U, 1U, Side::Sell, OrderType::Limit, 10050, 30U, 10U);
+        const Order s2(2U, 1U, Side::Sell, OrderType::Limit, 10050, 30U, 20U);
+        const Order b1(3U, 1U, Side::Buy, OrderType::Limit, 10050, 50U, 30U);
+        j.record_submission(s1, live.submit_order(s1));
+        j.record_submission(s2, live.submit_order(s2));
+        const auto b1_res = live.submit_order(b1);
+        ASSERT_EQ(b1_res.trades.size(), 2U);
+        j.record_submit_order(b1);
+        j.record_order_accepted(b1_res.final_order, b1_res.sequence_number);
+        j.record_trade(b1_res.trades[0]);  // Intentionally omit b1_res.trades[1]
+
+        MatchingEngine replay_eng(1U);
+        const auto res = ReplayEngine::replay_into(j, replay_eng);
+        EXPECT_FALSE(res.matches_recorded_events);
+    }
+
+    // 3. Missing OrderCancelled after cancelling an active order
+    {
+        MatchingEngine live(1U);
+        EventJournal j;
+        const Order o1(1U, 1U, Side::Buy, OrderType::Limit, 10000, 10U, 10U);
+        j.record_submission(o1, live.submit_order(o1));
+        j.record_cancel_command(1U, 1U, 20U);  // Intentionally omit OrderCancelled
+
+        MatchingEngine replay_eng(1U);
+        const auto res = ReplayEngine::replay_into(j, replay_eng);
+        EXPECT_FALSE(res.matches_recorded_events);
+    }
+
+    // 4. Gateway-rejected order recorded via record_submission() skips engine submission on replay
+    {
+        MatchingEngine live(1U);
+        OrderGateway gateway(live);
+        EventJournal j;
+
+        const Order bad_order(kInvalidOrderId, 1U, Side::Buy, OrderType::Limit, 10000, 10U, 10U);
+        const auto bad_gw = gateway.validate_and_submit(bad_order);
+        ASSERT_FALSE(bad_gw.accepted);
+        j.record_submission(bad_order, bad_gw.engine_result);
+
+        const Order good_order(1U, 1U, Side::Buy, OrderType::Limit, 10000, 25U, 20U);
+        const auto good_gw = gateway.validate_and_submit(good_order);
+        ASSERT_TRUE(good_gw.accepted);
+        j.record_submission(good_order, good_gw.engine_result);
+
+        MatchingEngine replay_eng(1U);
+        const auto res = ReplayEngine::replay_into(j, replay_eng);
+        EXPECT_TRUE(res.matches_recorded_events);
+        EXPECT_EQ(res.commands_replayed, 2U);
+        EXPECT_EQ(replay_eng.next_sequence_number(), live.next_sequence_number());
+        EXPECT_EQ(replay_eng.book().best_bid(), 10000);
+        EXPECT_EQ(replay_eng.book().best_bid_quantity(), 25U);
+    }
 }
 
 }  // namespace martingale::tests

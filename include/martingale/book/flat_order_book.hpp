@@ -195,7 +195,8 @@ public:
         if (order.price <= 0) {
             throw std::invalid_argument("Limit order price must be positive");
         }
-        if (!is_valid_side(order.side) || !order.is_active() || order.remaining_quantity == 0U) {
+        if (!is_valid_side(order.side) || !order.is_active() || order.remaining_quantity == 0U ||
+            order.remaining_quantity > order.initial_quantity) {
             throw std::invalid_argument("Invalid or inactive order");
         }
         if (lookup_node(order.id) != nullptr) {
