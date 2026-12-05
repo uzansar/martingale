@@ -81,6 +81,9 @@ void emit_lines(const std::vector<std::string>& lines) {
         std::cout << line << '\n';
     }
     std::cout.flush();
+    if (!std::cout) {
+        g_stop_requested = 1;
+    }
 }
 
 }  // namespace
@@ -96,8 +99,18 @@ int main(int argc, char* argv[]) {
             return 0;
         }
 
-        std::signal(SIGINT, handle_signal);
-        std::signal(SIGTERM, handle_signal);
+        struct sigaction stop_sa{};
+        stop_sa.sa_handler = handle_signal;
+        sigemptyset(&stop_sa.sa_mask);
+        stop_sa.sa_flags = 0;
+        ::sigaction(SIGINT, &stop_sa, nullptr);
+        ::sigaction(SIGTERM, &stop_sa, nullptr);
+
+        struct sigaction pipe_sa{};
+        pipe_sa.sa_handler = SIG_IGN;
+        sigemptyset(&pipe_sa.sa_mask);
+        pipe_sa.sa_flags = 0;
+        ::sigaction(SIGPIPE, &pipe_sa, nullptr);
 
         martingale::ExchangeDaemonConfig cfg;
         cfg.seed = opts.seed;
@@ -110,9 +123,14 @@ int main(int argc, char* argv[]) {
         martingale::ExchangeDaemon daemon(std::move(cfg));
         emit_lines(daemon.initial_events());
 
+        constexpr std::size_t kMaxLineBytes = 64U * 1024U;
+        constexpr std::string_view kLineTooLongReject =
+            R"({"type":"reject","cmd":"unknown","order_id":0,"client_order_id":"","reason":"LineTooLong"})";
+
         std::string input_buffer;
         std::array<char, 4096> read_buf{};
         bool stdin_eof = false;
+        bool dropping_oversized_line = false;
 
         auto next_tick = std::chrono::steady_clock::now() +
                          std::chrono::milliseconds(opts.tick_ms);
@@ -141,21 +159,57 @@ int main(int argc, char* argv[]) {
             if (poll_rc > 0 && (pfd.revents & (POLLIN | POLLHUP)) != 0) {
                 const ssize_t n = ::read(STDIN_FILENO, read_buf.data(), read_buf.size());
                 if (n > 0) {
-                    input_buffer.append(read_buf.data(), static_cast<std::size_t>(n));
-                    std::size_t nl_pos = std::string::npos;
-                    while ((nl_pos = input_buffer.find('\n')) != std::string::npos) {
-                        std::string line = input_buffer.substr(0U, nl_pos);
-                        input_buffer.erase(0U, nl_pos + 1U);
-                        if (!line.empty() && line.back() == '\r') {
-                            line.pop_back();
+                    std::string_view chunk{read_buf.data(), static_cast<std::size_t>(n)};
+                    while (!chunk.empty()) {
+                        if (dropping_oversized_line) {
+                            const std::size_t nl_pos = chunk.find('\n');
+                            if (nl_pos == std::string_view::npos) {
+                                chunk = {};
+                                break;
+                            }
+                            chunk.remove_prefix(nl_pos + 1U);
+                            dropping_oversized_line = false;
+                            continue;
                         }
-                        if (!line.empty()) {
-                            emit_lines(daemon.handle_command_line(line));
+
+                        const std::size_t nl_pos = chunk.find('\n');
+                        if (nl_pos != std::string_view::npos) {
+                            if (input_buffer.size() + nl_pos > kMaxLineBytes) {
+                                input_buffer.clear();
+                                emit_lines({std::string{kLineTooLongReject}});
+                                chunk.remove_prefix(nl_pos + 1U);
+                                continue;
+                            }
+                            input_buffer.append(chunk.substr(0U, nl_pos));
+                            if (!input_buffer.empty() && input_buffer.back() == '\r') {
+                                input_buffer.pop_back();
+                            }
+                            if (!input_buffer.empty()) {
+                                emit_lines(daemon.handle_command_line(input_buffer));
+                            }
+                            input_buffer.clear();
+                            chunk.remove_prefix(nl_pos + 1U);
+                        } else {
+                            if (input_buffer.size() + chunk.size() > kMaxLineBytes) {
+                                input_buffer.clear();
+                                dropping_oversized_line = true;
+                                emit_lines({std::string{kLineTooLongReject}});
+                                break;
+                            }
+                            input_buffer.append(chunk);
+                            break;
                         }
                     }
                 } else if (n == 0) {
-                    if (!input_buffer.empty()) {
-                        emit_lines(daemon.handle_command_line(input_buffer));
+                    if (!dropping_oversized_line && !input_buffer.empty()) {
+                        if (input_buffer.back() == '\r') {
+                            input_buffer.pop_back();
+                        }
+                        if (input_buffer.size() > kMaxLineBytes) {
+                            emit_lines({std::string{kLineTooLongReject}});
+                        } else if (!input_buffer.empty()) {
+                            emit_lines(daemon.handle_command_line(input_buffer));
+                        }
                         input_buffer.clear();
                     }
                     stdin_eof = true;

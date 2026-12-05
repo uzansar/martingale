@@ -841,13 +841,21 @@ private:
     }
 
     static void write_json_escaped(std::ostringstream& os, std::string_view text) {
+        static constexpr char kHexDigits[] = "0123456789abcdef";
         for (const char ch : text) {
+            const auto byte = static_cast<unsigned char>(ch);
             switch (ch) {
                 case '\"':
                     os << "\\\"";
                     break;
                 case '\\':
                     os << "\\\\";
+                    break;
+                case '\b':
+                    os << "\\b";
+                    break;
+                case '\f':
+                    os << "\\f";
                     break;
                 case '\n':
                     os << "\\n";
@@ -859,7 +867,12 @@ private:
                     os << "\\t";
                     break;
                 default:
-                    os << ch;
+                    if (byte < 0x20U) {
+                        os << "\\u00" << kHexDigits[(byte >> 4U) & 0x0FU]
+                           << kHexDigits[byte & 0x0FU];
+                    } else {
+                        os << ch;
+                    }
                     break;
             }
         }
