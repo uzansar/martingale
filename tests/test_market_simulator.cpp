@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <stdexcept>
 #include <vector>
 
 namespace martingale::tests {
@@ -252,6 +253,45 @@ TEST(MarketSimulatorTest, SimulatorIsStrictlyDeterministicForIdenticalSeed) {
     EXPECT_EQ(res_a.agent_metrics, res_b.agent_metrics);
 
     EXPECT_NE(res_a.trades, res_diff.trades);
+}
+
+TEST(MarketSimulatorTest, RejectsInvalidAgentAndSimulatorConfigurations) {
+    MarketMakerConfig bad_mm;
+    bad_mm.half_spread_ticks = 0;
+    EXPECT_THROW(MarketMakerAgent(0U, bad_mm), std::invalid_argument);
+    bad_mm.half_spread_ticks = -1;
+    EXPECT_THROW(MarketMakerAgent(0U, bad_mm), std::invalid_argument);
+
+    RandomTraderConfig bad_rand_zero_min;
+    bad_rand_zero_min.min_quantity = 0U;
+    EXPECT_THROW(RandomTraderAgent(0U, bad_rand_zero_min), std::invalid_argument);
+
+    RandomTraderConfig bad_rand_inverted;
+    bad_rand_inverted.min_quantity = 50U;
+    bad_rand_inverted.max_quantity = 10U;
+    EXPECT_THROW(RandomTraderAgent(0U, bad_rand_inverted), std::invalid_argument);
+
+    RandomTraderConfig bad_rand_offset;
+    bad_rand_offset.max_price_offset_ticks = -1;
+    EXPECT_THROW(RandomTraderAgent(0U, bad_rand_offset), std::invalid_argument);
+
+    // max_resting_orders == 0 must not invoke front()/pop_front() UB
+    RandomTraderConfig zero_resting_cfg;
+    zero_resting_cfg.max_resting_orders = 0U;
+    zero_resting_cfg.market_order_probability = 0.0;
+    RandomTraderAgent zero_resting_trader(0U, zero_resting_cfg);
+    RecordingSink sink;
+    const SimulationContext ctx{0U, 1U, 1000U, 10000, 9999, 10U, 10001, 10U};
+    EXPECT_NO_THROW(zero_resting_trader.on_step(ctx, sink));
+    EXPECT_EQ(sink.events.size(), 1U);
+
+    InstitutionalTraderConfig bad_inst;
+    bad_inst.execution_interval_steps = 0U;
+    EXPECT_THROW(InstitutionalTraderAgent(0U, bad_inst), std::invalid_argument);
+
+    SimulationConfig bad_sim;
+    bad_sim.fundamental_step_sigma_ticks = -1;
+    EXPECT_THROW(MarketSimulator{bad_sim}, std::invalid_argument);
 }
 
 }  // namespace martingale::tests

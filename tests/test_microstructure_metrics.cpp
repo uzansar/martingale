@@ -285,4 +285,21 @@ TEST(MicrostructureMetricsTest, InstitutionalOrderSizeIncreasesExecutionSlippage
               small_summary.institutional_impact->slippage_bps);
 }
 
+TEST(MicrostructureMetricsTest, SingleStepSimulationComputesNonZeroTradeIntensityRates) {
+    SimulationResult single_step;
+    single_step.step_records.push_back(
+        make_step(0U, 1'000'000ULL, 10000, 9999, 10U, 10001, 10U));
+    single_step.trades.push_back(
+        Trade{1U, 10001, 50U, 1U, 2U, 1U, 1'000'000ULL, 1U, Side::Buy});
+    single_step.trades.push_back(
+        Trade{2U, 9999, 50U, 3U, 4U, 2U, 1'000'000ULL, 1U, Side::Sell});
+
+    const MicrostructureSummary summary = MicrostructureAnalyzer::analyze(single_step);
+    EXPECT_EQ(summary.num_steps, 1U);
+    EXPECT_EQ(summary.trade_intensity.trade_count, 2U);
+    EXPECT_EQ(summary.trade_intensity.total_volume, 100U);
+    EXPECT_DOUBLE_EQ(summary.trade_intensity.trades_per_second, 2000.0);
+    EXPECT_DOUBLE_EQ(summary.trade_intensity.volume_per_second, 100000.0);
+}
+
 }  // namespace martingale::tests

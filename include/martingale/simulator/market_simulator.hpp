@@ -14,6 +14,7 @@
 #include <memory>
 #include <optional>
 #include <random>
+#include <stdexcept>
 #include <unordered_map>
 #include <vector>
 
@@ -67,11 +68,17 @@ struct SimulationResult {
 /// FastMatchingEngine (FlatOrderBook + ObjectPool) and MarketDataPublisher.
 class MarketSimulator {
 public:
-    explicit MarketSimulator(SimulationConfig config = {}) : config_(config) {}
+    explicit MarketSimulator(SimulationConfig config = {}) : config_(config) {
+        if (config_.fundamental_step_sigma_ticks < 0) {
+            throw std::invalid_argument(
+                "SimulationConfig::fundamental_step_sigma_ticks must be non-negative");
+        }
+    }
 
     [[nodiscard]] SimulationResult run() const {
         FastMatchingEngine engine(config_.instrument_id);
         MarketDataPublisher publisher;
+        publisher.set_retain_events(false);
         std::vector<std::unique_ptr<TradingAgent>> agents;
         std::unordered_map<OrderId, std::size_t> order_owners;
 
