@@ -58,10 +58,12 @@ TEST(OrderBookTest, BidAndAskSortingAndBboQueries) {
     EXPECT_EQ(book.quantity_at_price(Side::Sell, 10100), 300U);
     EXPECT_EQ(book.quantity_at_price(Side::Sell, 10999), 0U);
 
-    ASSERT_NE(book.best_order(Side::Buy), nullptr);
-    EXPECT_EQ(book.best_order(Side::Buy)->id, 2U);
-    ASSERT_NE(book.best_order(Side::Sell), nullptr);
-    EXPECT_EQ(book.best_order(Side::Sell)->id, 6U);
+    const Order* const best_buy = book.best_order(Side::Buy);
+    ASSERT_NE(best_buy, nullptr);
+    EXPECT_EQ(best_buy->id, 2U);
+    const Order* const best_sell = book.best_order(Side::Sell);
+    ASSERT_NE(best_sell, nullptr);
+    EXPECT_EQ(best_sell->id, 6U);
 }
 
 TEST(OrderBookTest, RejectsDuplicateOrderIdAndInvalidInstrumentOrType) {
@@ -122,9 +124,10 @@ TEST(OrderBookTest, FillBestOrderUpdatesBookAndRemovesCompletedOrders) {
     ASSERT_TRUE(book.add_order(Order(12U, 1U, Side::Sell, OrderType::Limit, 10100, 200U, 30U)));
 
     book.fill_best_order(Side::Sell, 40U);
-    ASSERT_NE(book.find_order(10U), nullptr);
-    EXPECT_EQ(book.find_order(10U)->remaining_quantity, 60U);
-    EXPECT_EQ(book.find_order(10U)->status, OrderStatus::PartiallyFilled);
+    const Order* const order10 = book.find_order(10U);
+    ASSERT_NE(order10, nullptr);
+    EXPECT_EQ(order10->remaining_quantity, 60U);
+    EXPECT_EQ(order10->status, OrderStatus::PartiallyFilled);
     EXPECT_EQ(book.best_ask_quantity(), 110U);
     EXPECT_EQ(book.active_order_count(), 3U);
 
@@ -132,8 +135,9 @@ TEST(OrderBookTest, FillBestOrderUpdatesBookAndRemovesCompletedOrders) {
     EXPECT_EQ(book.find_order(10U), nullptr);
     EXPECT_EQ(book.best_ask(), 10075);
     EXPECT_EQ(book.best_ask_quantity(), 50U);
-    ASSERT_NE(book.best_order(Side::Sell), nullptr);
-    EXPECT_EQ(book.best_order(Side::Sell)->id, 11U);
+    const Order* const best_sell = book.best_order(Side::Sell);
+    ASSERT_NE(best_sell, nullptr);
+    EXPECT_EQ(best_sell->id, 11U);
     EXPECT_EQ(book.active_order_count(), 2U);
 
     book.fill_best_order(Side::Sell, 50U);
