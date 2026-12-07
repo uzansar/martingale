@@ -2,12 +2,32 @@
   "use strict";
 
   const TICK_SIZE = 0.01;
+  const SESSION_STORAGE_KEY = "martingale_session_id";
+  function getOrCreateSessionId() {
+    try {
+      const existing = window.sessionStorage.getItem(SESSION_STORAGE_KEY);
+      if (existing && existing.trim()) {
+        return existing.trim();
+      }
+      const generated =
+        typeof window.crypto?.randomUUID === "function"
+          ? `tab-${window.crypto.randomUUID().slice(0, 12)}`
+          : `tab-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+      window.sessionStorage.setItem(SESSION_STORAGE_KEY, generated);
+      return generated;
+    } catch {
+      return `tab-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+    }
+  }
+  const SESSION_ID = getOrCreateSessionId();
+
   const state = {
     side: "BUY",
     orderType: "LIMIT",
     snapshot: null,
     portfolio: {
       cash: 100000,
+      buying_power: 100000,
       position: 0,
       realized_pnl: 0,
       unrealized_pnl: 0,
@@ -26,6 +46,7 @@
     regimeBadge: document.getElementById("regime-badge"),
     latencyBadge: document.getElementById("latency-badge"),
     seqBadge: document.getElementById("seq-badge"),
+    sessionBadge: document.getElementById("session-badge"),
     kpiCash: document.getElementById("kpi-cash"),
     kpiPosition: document.getElementById("kpi-position"),
     kpiRealized: document.getElementById("kpi-realized"),
@@ -42,6 +63,7 @@
     orderPrice: document.getElementById("order-price"),
     orderQty: document.getElementById("order-qty"),
     estNotional: document.getElementById("est-notional"),
+    buyingPower: document.getElementById("buying-power"),
     submitBtn: document.getElementById("submit-order-btn"),
     sideBuy: document.getElementById("side-buy"),
     sideSell: document.getElementById("side-sell"),
@@ -132,11 +154,15 @@
     }
     const price = Number(midTicks) * TICK_SIZE;
     const nowSec = Math.floor(Date.now() / 1000);
-    const t = Math.max(nowSec, state.lastChartTime + 1);
+    const t = Math.max(nowSec, state.lastChartTime);
     state.lastChartTime = t;
-    state.midHistory.push({ time: t, value: price });
-    if (state.midHistory.length > 240) {
-      state.midHistory.shift();
+    if (state.midHistory.length > 0 && state.midHistory[state.midHistory.length - 1].time === t) {
+      state.midHistory[state.midHistory.length - 1].value = price;
+    } else {
+      state.midHistory.push({ time: t, value: price });
+      if (state.midHistory.length > 240) {
+        state.midHistory.shift();
+      }
     }
     if (tvSeries) {
       tvSeries.update({ time: t, value: price });
@@ -160,6 +186,7 @@
     if (state.fillMarkers.length > 40) {
       state.fillMarkers.shift();
     }
+    state.fillMarkers.sort((a, b) => a.time - b.time);
     if (typeof tvSeries.setMarkers === "function") {
       tvSeries.setMarkers(state.fillMarkers);
     }
@@ -192,8 +219,7 @@
     ctx.stroke();
   }
 
-  function renderSnapshot(snap) {
-    state.snapshot = snap;
+  function renderLadder(snap) {
     if (!snap) {
       return;
     }
@@ -253,7 +279,17 @@
       els.spreadDisplay.textContent = "--";
       els.bboSummary.textContent = "BID -- / ASK --";
     }
+  }
 
+  function renderSnapshot(snap) {
+    state.snapshot = snap;
+    if (!snap) {
+      return;
+    }
+
+    renderLadder(snap);
+
+    const mid = snap.mid;
     if (!state.priceEditedByUser && mid !== null && mid !== undefined) {
       els.orderPrice.value = fmtTicks(mid);
       updateEstimatedNotional();
@@ -271,6 +307,9 @@
   function renderPortfolio(portfolio) {
     state.portfolio = portfolio;
     els.kpiCash.textContent = fmtMoney(portfolio.cash);
+    if (els.buyingPower) {
+      els.buyingPower.textContent = fmtMoney(portfolio.buying_power ?? portfolio.cash);
+    }
     els.kpiPosition.textContent = String(portfolio.position || 0);
     els.kpiRealized.textContent = fmtMoney(portfolio.realized_pnl);
     els.kpiUnrealized.textContent = fmtMoney(portfolio.unrealized_pnl);
@@ -304,7 +343,7 @@
     }
 
     if (state.snapshot) {
-      renderSnapshot(state.snapshot);
+      renderLadder(state.snapshot);
     }
   }
 
@@ -396,36 +435,45 @@
 
   els.openOrdersBody.addEventListener("click", async (evt) => {
     const btn = evt.target.closest(".cancel-btn");
-    if (!btn) return;
+    if (!btn || btn.disabled) return;
     const orderId = Number(btn.dataset.cancelId);
+    btn.disabled = true;
     try {
       const res = await fetch("/api/cancel", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ order_id: orderId }),
+        body: JSON.stringify({ order_id: orderId, session_id: SESSION_ID }),
       });
       const data = await res.json();
       if (!res.ok) {
-        showToast(`Cancel rejected: ${data.detail?.reason || res.statusText}`, true);
+        showToast(
+          `Cancel rejected: ${data.detail?.message || data.detail?.reason || res.statusText}`,
+          true
+        );
         return;
       }
       renderPortfolio(data.portfolio);
       showToast(`Cancelled order #${orderId}`);
     } catch (err) {
       showToast(`Cancel error: ${err.message}`, true);
+    } finally {
+      btn.disabled = false;
     }
   });
 
   els.submitBtn.addEventListener("click", async () => {
+    if (els.submitBtn.disabled) return;
     const qty = Math.round(Number(els.orderQty.value || 0));
     const payload = {
       side: state.side,
       order_type: state.orderType,
       qty,
+      session_id: SESSION_ID,
     };
     if (state.orderType === "LIMIT") {
       payload.price = Math.round(Number(els.orderPrice.value || 0) * 100);
     }
+    els.submitBtn.disabled = true;
     try {
       const res = await fetch("/api/order", {
         method: "POST",
@@ -434,7 +482,10 @@
       });
       const data = await res.json();
       if (!res.ok) {
-        showToast(`Order rejected: ${data.detail?.reason || JSON.stringify(data.detail)}`, true);
+        showToast(
+          `Order rejected: ${data.detail?.message || data.detail?.reason || JSON.stringify(data.detail)}`,
+          true
+        );
         return;
       }
       renderPortfolio(data.portfolio);
@@ -442,6 +493,8 @@
       showToast(`${state.side} ${state.orderType} #${ack.order_id} (${ack.status})`);
     } catch (err) {
       showToast(`Order error: ${err.message}`, true);
+    } finally {
+      els.submitBtn.disabled = false;
     }
   });
 
@@ -484,20 +537,44 @@
   });
 
   els.resetBtn.addEventListener("click", async () => {
+    els.resetBtn.disabled = true;
     try {
-      const res = await fetch("/api/reset", { method: "POST" });
+      const res = await fetch(`/api/reset?session_id=${encodeURIComponent(SESSION_ID)}`, {
+        method: "POST",
+      });
       const data = await res.json();
-      state.trades = [];
+      if (!res.ok) {
+        showToast(`Reset failed: ${data.detail?.reason || res.statusText}`, true);
+        return;
+      }
       state.midHistory = [];
       state.fillMarkers = [];
+      state.lastChartTime = 0;
       state.priceEditedByUser = false;
-      renderTrades();
+      if (tvSeries) {
+        tvSeries.setData([]);
+        if (typeof tvSeries.setMarkers === "function") {
+          tvSeries.setMarkers([]);
+        }
+      } else {
+        drawFallbackCanvas();
+      }
+      if (data.scope === "exchange") {
+        state.trades = [];
+        renderTrades();
+      }
       if (data.portfolio) {
         renderPortfolio(data.portfolio);
       }
-      showToast("Exchange & paper account reset to $100,000.00");
+      showToast(
+        data.scope === "exchange"
+          ? "Exchange & paper account reset to $100,000.00"
+          : "Paper account reset to $100,000.00"
+      );
     } catch (err) {
       showToast(`Reset error: ${err.message}`, true);
+    } finally {
+      els.resetBtn.disabled = false;
     }
   });
 
@@ -525,12 +602,9 @@
     }
   }
 
-  async function bootstrap() {
-    initChart();
-    updateTicketUI();
-
+  async function fetchState() {
     try {
-      const res = await fetch("/api/state");
+      const res = await fetch(`/api/state?session_id=${encodeURIComponent(SESSION_ID)}`);
       if (res.ok) {
         const data = await res.json();
         if (data.portfolio) renderPortfolio(data.portfolio);
@@ -544,13 +618,31 @@
     } catch {
       // Initial state will also arrive via WebSocket
     }
+  }
 
+  async function bootstrap() {
+    initChart();
+    updateTicketUI();
+    if (els.sessionBadge) {
+      els.sessionBadge.textContent = `SESSION ${SESSION_ID.slice(0, 12)}`;
+    }
+
+    await fetchState();
+
+    let wsReconnectAttempts = 0;
     function connectWs() {
       const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-      const ws = new WebSocket(`${proto}//${window.location.host}/ws/market`);
+      const ws = new WebSocket(
+        `${proto}//${window.location.host}/ws/market?session_id=${encodeURIComponent(SESSION_ID)}`
+      );
       ws.onopen = () => {
+        const isReconnect = wsReconnectAttempts > 0;
+        wsReconnectAttempts = 0;
         els.wsStatus.textContent = "CONNECTED";
         els.wsStatus.className = "badge badge-status status-connected";
+        if (isReconnect) {
+          fetchState();
+        }
       };
       ws.onmessage = (msg) => {
         try {
@@ -560,9 +652,11 @@
         }
       };
       ws.onclose = () => {
+        wsReconnectAttempts += 1;
         els.wsStatus.textContent = "RECONNECTING";
         els.wsStatus.className = "badge badge-status status-connecting";
-        setTimeout(connectWs, 1000);
+        const delayMs = Math.min(8000, 1000 * Math.pow(2, wsReconnectAttempts - 1));
+        setTimeout(connectWs, delayMs);
       };
     }
     connectWs();
