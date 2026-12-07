@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import tempfile
 from collections import deque
@@ -13,6 +14,8 @@ from pathlib import Path
 from typing import Any
 
 from server.portfolio import PortfolioManager
+
+logger = logging.getLogger(__name__)
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_SERVER_BIN = PROJECT_ROOT / "build" / "gcc-release" / "martingale_server"
@@ -76,6 +79,7 @@ class ExchangeBridge:
 
         self._proc: asyncio.subprocess.Process | None = None
         self._reader_task: asyncio.Task[None] | None = None
+        self._stderr_task: asyncio.Task[None] | None = None
         self._cmd_lock = asyncio.Lock()
         self._lifecycle_lock = asyncio.Lock()
         self._startup_ready = asyncio.Event()
@@ -97,6 +101,15 @@ class ExchangeBridge:
         mid = self.latest_snapshot.get("mid")
         return int(mid) if mid is not None else None
 
+    @staticmethod
+    async def _cancel_task(task: asyncio.Task[None] | None) -> None:
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+
     async def start(self) -> None:
         self._startup_ready.clear()
         self.latest_snapshot = None
@@ -114,8 +127,13 @@ class ExchangeBridge:
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
+        self._stderr_task = asyncio.create_task(self._drain_stderr())
         self._reader_task = asyncio.create_task(self._read_loop())
-        await asyncio.wait_for(self._startup_ready.wait(), timeout=10.0)
+        try:
+            await asyncio.wait_for(self._startup_ready.wait(), timeout=10.0)
+        except Exception:
+            await self.stop()
+            raise
 
     async def stop(self) -> None:
         if self._proc is not None and self._proc.returncode is None:
@@ -134,13 +152,10 @@ class ExchangeBridge:
                 except ProcessLookupError:
                     pass
 
-        if self._reader_task is not None and not self._reader_task.done():
-            self._reader_task.cancel()
-            try:
-                await self._reader_task
-            except asyncio.CancelledError:
-                pass
+        await self._cancel_task(self._reader_task)
+        await self._cancel_task(self._stderr_task)
         self._reader_task = None
+        self._stderr_task = None
         self._proc = None
 
     async def send_command(
@@ -179,13 +194,10 @@ class ExchangeBridge:
                     pass
                 await self._proc.wait()
 
-            if self._reader_task is not None and not self._reader_task.done():
-                self._reader_task.cancel()
-                try:
-                    await self._reader_task
-                except asyncio.CancelledError:
-                    pass
+            await self._cancel_task(self._reader_task)
+            await self._cancel_task(self._stderr_task)
             self._reader_task = None
+            self._stderr_task = None
             self._proc = None
 
             await self.start()
@@ -229,6 +241,29 @@ class ExchangeBridge:
                 queue.put_nowait(event)
             except asyncio.QueueFull:
                 pass
+
+    async def _drain_stderr(self) -> None:
+        if self._proc is None or self._proc.stderr is None:
+            return
+        buf = ""
+        try:
+            while True:
+                chunk = await self._proc.stderr.read(4096)
+                if not chunk:
+                    break
+                buf += chunk.decode("utf-8", errors="replace")
+                while "\n" in buf:
+                    line, buf = buf.split("\n", 1)
+                    stripped = line.rstrip("\r")
+                    if stripped:
+                        logger.warning("martingale_server stderr: %s", stripped)
+                if len(buf) > 4096:
+                    logger.warning("martingale_server stderr: %s", buf)
+                    buf = ""
+            if buf.strip():
+                logger.warning("martingale_server stderr: %s", buf.strip())
+        except asyncio.CancelledError:
+            raise
 
     async def _read_loop(self) -> None:
         assert self._proc is not None and self._proc.stdout is not None

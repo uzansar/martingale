@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import logging
 import sys
 from pathlib import Path
 
@@ -12,6 +14,8 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+import server.engine_bridge as engine_bridge_mod  # noqa: E402
+from server.engine_bridge import ExchangeBridge  # noqa: E402
 from server.main import create_app  # noqa: E402
 
 
@@ -159,3 +163,53 @@ def test_crash_replay_parity(tmp_path: Path) -> None:
         post_state = client.get("/api/state").json()["book_snapshot"]
         assert post_state["bids"] == pre_state["bids"]
         assert post_state["asks"] == pre_state["asks"]
+
+
+def test_stderr_pipe_is_drained_without_deadlock(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    stub_script = tmp_path / "noisy_daemon.py"
+    stub_script.write_text(
+        "\n".join(
+            [
+                "import json, sys",
+                'line = ("E" * 63) + "\\n"',
+                "for _ in range(4096):",
+                "    sys.stderr.write(line)",
+                "sys.stderr.flush()",
+                'snap = {"type":"book_snapshot","sequence":1,"regime":"calm","bids":[],"asks":[]}',
+                'stats = {"type":"stats","sequence":1,"regime":"calm","recovered_from_wal":False}',
+                "sys.stdout.write(json.dumps(snap) + '\\n')",
+                "sys.stdout.write(json.dumps(stats) + '\\n')",
+                "sys.stdout.flush()",
+                "for raw in sys.stdin:",
+                "    if raw.strip():",
+                "        sys.stdout.write(json.dumps(snap) + '\\n')",
+                "        sys.stdout.flush()",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(
+        engine_bridge_mod,
+        "resolve_server_command",
+        lambda **kwargs: [sys.executable, str(stub_script)],
+    )
+
+    async def _exercise() -> None:
+        bridge = ExchangeBridge(wal_path=tmp_path / "wal.jrn", tick_ms=0)
+        await bridge.start()
+        assert bridge._stderr_task is not None
+        resp = await bridge.send_command({"cmd": "snapshot"}, wait_for=("book_snapshot",))
+        assert resp["type"] == "book_snapshot"
+        await bridge.stop()
+        assert bridge._stderr_task is None
+        assert bridge._reader_task is None
+
+    with caplog.at_level(logging.WARNING, logger="server.engine_bridge"):
+        asyncio.run(_exercise())
+
+    assert any("martingale_server stderr:" in rec.message for rec in caplog.records)
