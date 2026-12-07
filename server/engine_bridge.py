@@ -85,6 +85,10 @@ class ExchangeBridge:
         self._startup_ready = asyncio.Event()
         self._pending_future: asyncio.Future[dict[str, Any]] | None = None
         self._pending_types: set[str] = set()
+        self._pending_req_id: str | None = None
+        self._pending_ack: dict[str, Any] | None = None
+        self._wait_for_trailing_snapshot: bool = False
+        self._req_counter: int = 0
         self._subscribers: set[asyncio.Queue[dict[str, Any]]] = set()
 
         self.latest_snapshot: dict[str, Any] | None = None
@@ -162,16 +166,24 @@ class ExchangeBridge:
         self,
         payload: dict[str, Any],
         wait_for: tuple[str, ...] = ("ack", "reject"),
+        wait_for_snapshot_after_ack: bool = False,
     ) -> dict[str, Any]:
         if not self.is_running or self._proc is None or self._proc.stdin is None:
             raise RuntimeError("Exchange engine daemon is not running")
 
-        line = json.dumps(payload, separators=(",", ":")) + "\n"
         async with self._cmd_lock:
+            self._req_counter += 1
+            req_id = f"req-{self._req_counter}"
+            wire_payload = {**payload, "req_id": req_id}
+            line = json.dumps(wire_payload, separators=(",", ":")) + "\n"
+
             loop = asyncio.get_running_loop()
             fut: asyncio.Future[dict[str, Any]] = loop.create_future()
             self._pending_future = fut
             self._pending_types = set(wait_for)
+            self._pending_req_id = req_id
+            self._pending_ack = None
+            self._wait_for_trailing_snapshot = wait_for_snapshot_after_ack
             try:
                 self._proc.stdin.write(line.encode("utf-8"))
                 await self._proc.stdin.drain()
@@ -179,6 +191,9 @@ class ExchangeBridge:
             finally:
                 self._pending_future = None
                 self._pending_types = set()
+                self._pending_req_id = None
+                self._pending_ack = None
+                self._wait_for_trailing_snapshot = False
 
     async def crash_and_replay(self) -> dict[str, Any]:
         async with self._lifecycle_lock:
@@ -302,9 +317,16 @@ class ExchangeBridge:
                 if (
                     self._pending_future is not None
                     and not self._pending_future.done()
-                    and msg_type in self._pending_types
+                    and event.get("req_id") == self._pending_req_id
                 ):
-                    self._pending_future.set_result(event)
+                    if self._pending_ack is not None:
+                        if msg_type == "book_snapshot":
+                            self._pending_future.set_result(self._pending_ack)
+                    elif msg_type in self._pending_types:
+                        if msg_type == "ack" and self._wait_for_trailing_snapshot:
+                            self._pending_ack = event
+                        else:
+                            self._pending_future.set_result(event)
 
                 if (
                     not self._startup_ready.is_set()
@@ -314,5 +336,9 @@ class ExchangeBridge:
                     self._startup_ready.set()
 
                 self._broadcast(event)
+            if self._pending_future is not None and not self._pending_future.done():
+                self._pending_future.set_exception(
+                    RuntimeError("Exchange engine daemon exited unexpectedly")
+                )
         except asyncio.CancelledError:
             raise

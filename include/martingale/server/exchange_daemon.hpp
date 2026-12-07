@@ -142,6 +142,20 @@ public:
             out.push_back(format_reject(*cmd, 0U, parsed->get_string("client_order_id").value_or(""),
                                         "UnknownCommand"));
         }
+
+        if (const auto req_id = parsed->get_string("req_id"); req_id.has_value() && !req_id->empty()) {
+            std::ostringstream suffix_os;
+            suffix_os << ",\"req_id\":\"";
+            write_json_escaped(suffix_os, *req_id);
+            suffix_os << "\"}";
+            const std::string suffix = suffix_os.str();
+            for (auto& msg : out) {
+                if (!msg.empty() && msg.back() == '}') {
+                    msg.pop_back();
+                    msg.append(suffix);
+                }
+            }
+        }
         return out;
     }
 

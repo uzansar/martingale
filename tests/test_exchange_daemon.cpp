@@ -444,4 +444,33 @@ TEST(ExchangeDaemonTest, SubprocessRejectsOversizedNdjsonLineAndStaysResponsive)
     EXPECT_NE(snap_line.find("\"type\":\"book_snapshot\""), std::string::npos);
 }
 
+TEST(ExchangeDaemonTest, EchoesReqIdAcrossCommandEventsAndNotOnUnsolicitedTicks) {
+    ExchangeDaemon daemon;
+    static_cast<void>(daemon.handle_command_line(
+        R"({"cmd":"submit_order","side":"SELL","order_type":"LIMIT","price":10010,"qty":20,"client_order_id":"m1","req_id":"req-1"})"));
+
+    const auto buy_lines = daemon.handle_command_line(
+        R"({"cmd":"submit_order","side":"BUY","order_type":"MARKET","qty":10,"client_order_id":"t1","req_id":"req-2"})");
+    ASSERT_FALSE(buy_lines.empty());
+    EXPECT_TRUE(contains_substr(buy_lines, R"("type":"ack")"));
+    EXPECT_TRUE(contains_substr(buy_lines, R"("type":"trade")"));
+    EXPECT_TRUE(contains_substr(buy_lines, R"("type":"user_fill")"));
+    EXPECT_TRUE(contains_substr(buy_lines, R"("type":"book_snapshot")"));
+    for (const auto& line : buy_lines) {
+        EXPECT_NE(line.find(R"("req_id":"req-2")"), std::string::npos);
+    }
+
+    const auto snap_lines = daemon.handle_command_line(R"({"cmd":"snapshot","req_id":"req-3"})");
+    ASSERT_FALSE(snap_lines.empty());
+    for (const auto& line : snap_lines) {
+        EXPECT_NE(line.find(R"("req_id":"req-3")"), std::string::npos);
+    }
+
+    const auto tick_lines = daemon.step_bots();
+    ASSERT_FALSE(tick_lines.empty());
+    for (const auto& line : tick_lines) {
+        EXPECT_EQ(line.find(R"("req_id")"), std::string::npos);
+    }
+}
+
 }  // namespace martingale::tests

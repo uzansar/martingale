@@ -186,7 +186,11 @@ def test_stderr_pipe_is_drained_without_deadlock(
                 "sys.stdout.flush()",
                 "for raw in sys.stdin:",
                 "    if raw.strip():",
-                "        sys.stdout.write(json.dumps(snap) + '\\n')",
+                "        cmd = json.loads(raw)",
+                "        reply = dict(snap)",
+                '        if "req_id" in cmd:',
+                '            reply["req_id"] = cmd["req_id"]',
+                "        sys.stdout.write(json.dumps(reply) + '\\n')",
                 "        sys.stdout.flush()",
             ]
         ),
@@ -213,3 +217,85 @@ def test_stderr_pipe_is_drained_without_deadlock(
         asyncio.run(_exercise())
 
     assert any("martingale_server stderr:" in rec.message for rec in caplog.records)
+
+
+def test_crossing_order_returns_post_fill_portfolio_immediately(tmp_path: Path) -> None:
+    with _make_client(tmp_path) as client:
+        maker_resp = client.post(
+            "/api/order",
+            json={
+                "side": "SELL",
+                "order_type": "LIMIT",
+                "price": 10000,
+                "qty": 50,
+                "session_id": "maker",
+            },
+        )
+        assert maker_resp.status_code == 200
+        assert maker_resp.json()["accepted"] is True
+
+        taker_resp = client.post(
+            "/api/order",
+            json={
+                "side": "BUY",
+                "order_type": "MARKET",
+                "qty": 30,
+                "session_id": "taker",
+            },
+        )
+        assert taker_resp.status_code == 200
+        data = taker_resp.json()
+        assert data["accepted"] is True
+        portfolio = data["portfolio"]
+        assert portfolio["position"] == 30
+        assert portfolio["cash"] == pytest.approx(97_000.0)
+        assert portfolio["open_orders"] == []
+        assert len(portfolio["recent_fills"]) == 1
+        assert portfolio["recent_fills"][0]["qty"] == 30
+
+
+def test_snapshot_command_ignores_unsolicited_tick_snapshots(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stub_script = tmp_path / "tick_race_daemon.py"
+    stub_script.write_text(
+        "\n".join(
+            [
+                "import json, sys",
+                'init_snap = {"type":"book_snapshot","sequence":1,"regime":"calm","bids":[],"asks":[]}',
+                'init_stats = {"type":"stats","sequence":1,"regime":"calm","recovered_from_wal":False}',
+                "sys.stdout.write(json.dumps(init_snap) + '\\n')",
+                "sys.stdout.write(json.dumps(init_stats) + '\\n')",
+                "sys.stdout.flush()",
+                "for raw in sys.stdin:",
+                "    if raw.strip():",
+                "        cmd = json.loads(raw)",
+                '        unsolicited = {"type":"book_snapshot","sequence":10,"regime":"calm","bids":[],"asks":[]}',
+                '        solicited = {"type":"book_snapshot","sequence":11,"regime":"calm","bids":[],"asks":[]}',
+                '        if "req_id" in cmd:',
+                '            solicited["req_id"] = cmd["req_id"]',
+                "        sys.stdout.write(json.dumps(unsolicited) + '\\n')",
+                "        sys.stdout.write(json.dumps(solicited) + '\\n')",
+                "        sys.stdout.flush()",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(
+        engine_bridge_mod,
+        "resolve_server_command",
+        lambda **kwargs: [sys.executable, str(stub_script)],
+    )
+
+    async def _exercise() -> None:
+        bridge = ExchangeBridge(wal_path=tmp_path / "wal.jrn", tick_ms=0)
+        await bridge.start()
+        try:
+            resp = await bridge.send_command({"cmd": "snapshot"}, wait_for=("book_snapshot",))
+            assert resp["sequence"] == 11
+        finally:
+            await bridge.stop()
+
+    asyncio.run(_exercise())

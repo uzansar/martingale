@@ -119,7 +119,9 @@ def create_app(
         if req.order_type == "LIMIT":
             cmd["price"] = req.price
 
-        resp = await bridge.send_command(cmd, wait_for=("ack", "reject"))
+        resp = await bridge.send_command(
+            cmd, wait_for=("ack", "reject"), wait_for_snapshot_after_ack=True
+        )
         if resp.get("type") == "reject":
             raise HTTPException(
                 status_code=400,
@@ -141,6 +143,7 @@ def create_app(
         resp = await bridge.send_command(
             {"cmd": "cancel_order", "order_id": req.order_id},
             wait_for=("ack", "reject"),
+            wait_for_snapshot_after_ack=True,
         )
         if resp.get("type") == "reject":
             raise HTTPException(
@@ -163,6 +166,7 @@ def create_app(
         resp = await bridge.send_command(
             {"cmd": "set_regime", "regime": req.regime},
             wait_for=("ack", "reject"),
+            wait_for_snapshot_after_ack=True,
         )
         if resp.get("type") == "reject":
             raise HTTPException(status_code=400, detail=resp)
@@ -174,7 +178,9 @@ def create_app(
 
     @fastapi_app.post("/api/reset")
     async def reset_exchange(session_id: str = "default") -> dict[str, Any]:
-        resp = await bridge.send_command({"cmd": "reset"}, wait_for=("ack", "reject"))
+        resp = await bridge.send_command(
+            {"cmd": "reset"}, wait_for=("ack", "reject"), wait_for_snapshot_after_ack=True
+        )
         bridge.portfolio.reset()
         return {
             "ok": resp.get("type") == "ack",
