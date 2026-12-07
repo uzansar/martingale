@@ -132,11 +132,15 @@
     }
     const price = Number(midTicks) * TICK_SIZE;
     const nowSec = Math.floor(Date.now() / 1000);
-    const t = Math.max(nowSec, state.lastChartTime + 1);
+    const t = Math.max(nowSec, state.lastChartTime);
     state.lastChartTime = t;
-    state.midHistory.push({ time: t, value: price });
-    if (state.midHistory.length > 240) {
-      state.midHistory.shift();
+    if (state.midHistory.length > 0 && state.midHistory[state.midHistory.length - 1].time === t) {
+      state.midHistory[state.midHistory.length - 1].value = price;
+    } else {
+      state.midHistory.push({ time: t, value: price });
+      if (state.midHistory.length > 240) {
+        state.midHistory.shift();
+      }
     }
     if (tvSeries) {
       tvSeries.update({ time: t, value: price });
@@ -160,6 +164,7 @@
     if (state.fillMarkers.length > 40) {
       state.fillMarkers.shift();
     }
+    state.fillMarkers.sort((a, b) => a.time - b.time);
     if (typeof tvSeries.setMarkers === "function") {
       tvSeries.setMarkers(state.fillMarkers);
     }
@@ -192,8 +197,7 @@
     ctx.stroke();
   }
 
-  function renderSnapshot(snap) {
-    state.snapshot = snap;
+  function renderLadder(snap) {
     if (!snap) {
       return;
     }
@@ -253,7 +257,17 @@
       els.spreadDisplay.textContent = "--";
       els.bboSummary.textContent = "BID -- / ASK --";
     }
+  }
 
+  function renderSnapshot(snap) {
+    state.snapshot = snap;
+    if (!snap) {
+      return;
+    }
+
+    renderLadder(snap);
+
+    const mid = snap.mid;
     if (!state.priceEditedByUser && mid !== null && mid !== undefined) {
       els.orderPrice.value = fmtTicks(mid);
       updateEstimatedNotional();
@@ -304,7 +318,7 @@
     }
 
     if (state.snapshot) {
-      renderSnapshot(state.snapshot);
+      renderLadder(state.snapshot);
     }
   }
 
