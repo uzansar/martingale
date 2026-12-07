@@ -92,7 +92,7 @@ class ExchangeBridge:
         self._pending_ack: dict[str, Any] | None = None
         self._wait_for_trailing_snapshot: bool = False
         self._req_counter: int = 0
-        self._subscribers: set[asyncio.Queue[dict[str, Any]]] = set()
+        self._subscribers: dict[asyncio.Queue[dict[str, Any]], str] = {}
 
         self.latest_snapshot: dict[str, Any] | None = None
         self.latest_stats: dict[str, Any] | None = None
@@ -275,16 +275,20 @@ class ExchangeBridge:
                 self._restarting = False
 
     @asynccontextmanager
-    async def subscribe(self) -> AsyncIterator[asyncio.Queue[dict[str, Any]]]:
+    async def subscribe(self, session_id: str = "default") -> AsyncIterator[asyncio.Queue[dict[str, Any]]]:
         queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=256)
-        self._subscribers.add(queue)
+        self._subscribers[queue] = session_id
         try:
             yield queue
         finally:
-            self._subscribers.discard(queue)
+            self._subscribers.pop(queue, None)
 
-    def _broadcast(self, event: dict[str, Any]) -> None:
-        for queue in list(self._subscribers):
+    def _broadcast(
+        self, event: dict[str, Any], target_session_id: str | None = None
+    ) -> None:
+        for queue, sub_sid in list(self._subscribers.items()):
+            if target_session_id is not None and sub_sid != target_session_id:
+                continue
             if queue.full():
                 try:
                     queue.get_nowait()
@@ -294,6 +298,16 @@ class ExchangeBridge:
                 queue.put_nowait(event)
             except asyncio.QueueFull:
                 pass
+
+    def notify_portfolio(self, session_id: str) -> None:
+        self._broadcast(
+            {
+                "type": "portfolio",
+                "session_id": session_id,
+                "portfolio": self.portfolio.snapshot(session_id, self.current_mid_ticks()),
+            },
+            target_session_id=session_id,
+        )
 
     async def _drain_stderr(self) -> None:
         if self._proc is None or self._proc.stderr is None:
@@ -334,10 +348,13 @@ class ExchangeBridge:
                     continue
 
                 msg_type = str(event.get("type", ""))
+                target_session: str | None = None
                 if msg_type == "ack":
-                    self.portfolio.on_order_ack(event)
+                    target_session = self.portfolio.on_order_ack(event)
                 elif msg_type == "reject":
-                    self.portfolio.on_order_rejected(str(event.get("client_order_id", "")))
+                    target_session = self.portfolio.on_order_rejected(
+                        str(event.get("client_order_id", ""))
+                    )
                 elif msg_type == "book_snapshot":
                     self.latest_snapshot = event
                 elif msg_type == "stats":
@@ -346,13 +363,9 @@ class ExchangeBridge:
                     self.recent_trades.append(event)
                 elif msg_type == "user_fill":
                     sid = self.portfolio.on_user_fill(event)
-                    self._broadcast(
-                        {
-                            "type": "portfolio",
-                            "session_id": sid,
-                            "portfolio": self.portfolio.snapshot(sid, self.current_mid_ticks()),
-                        }
-                    )
+                    event["session_id"] = sid
+                    target_session = sid
+                    self.notify_portfolio(sid)
 
                 if (
                     self._pending_future is not None
@@ -375,7 +388,7 @@ class ExchangeBridge:
                 ):
                     self._startup_ready.set()
 
-                self._broadcast(event)
+                self._broadcast(event, target_session_id=target_session)
             if self._pending_future is not None and not self._pending_future.done():
                 self._pending_future.set_exception(
                     RuntimeError("Exchange engine daemon exited unexpectedly")

@@ -443,7 +443,7 @@ def test_pending_meta_cleared_on_reject_exception_and_reset(
             )
         assert bridge.portfolio._pending_meta == {}
 
-        # 4. /api/reset clears any leftover _pending_meta
+        # 4. /api/reset clears any leftover _pending_meta for the session and global reset
         monkeypatch.setattr(bridge, "send_command", orig_send)
         bridge.portfolio.register_pending_order(
             client_order_id="stale-1",
@@ -453,7 +453,248 @@ def test_pending_meta_cleared_on_reject_exception_and_reset(
             price=10000,
             qty=10,
         )
-        assert "stale-1" in bridge.portfolio._pending_meta
-        reset_resp = client.post("/api/reset")
-        assert reset_resp.status_code == 200
+        bridge.portfolio.register_pending_order(
+            client_order_id="stale-2",
+            session_id="s2",
+            side="BUY",
+            order_type="LIMIT",
+            price=10000,
+            qty=10,
+        )
+        reset_s1 = client.post("/api/reset", params={"session_id": "s1"})
+        assert reset_s1.status_code == 200
+        assert "stale-1" not in bridge.portfolio._pending_meta
+        assert "stale-2" in bridge.portfolio._pending_meta
+
+        reset_all = client.post(
+            "/api/reset", params={"session_id": "s1", "reset_exchange": "true"}
+        )
+        assert reset_all.status_code == 200
         assert bridge.portfolio._pending_meta == {}
+
+
+def test_multi_session_websocket_isolation(tmp_path: Path) -> None:
+    with _make_client(tmp_path) as client:
+        with (
+            client.websocket_connect("/ws/market?session_id=alice") as ws_alice,
+            client.websocket_connect("/ws/market?session_id=bob") as ws_bob,
+        ):
+            # Drain initial 3 messages (book_snapshot, stats, portfolio) for both sessions
+            for ws, sid in ((ws_alice, "alice"), (ws_bob, "bob")):
+                assert ws.receive_json()["type"] == "book_snapshot"
+                assert ws.receive_json()["type"] == "stats"
+                p = ws.receive_json()
+                assert p["type"] == "portfolio"
+                assert p["session_id"] == sid
+
+            # Alice posts a resting SELL limit order; Bob crosses it with a MARKET BUY
+            r_alice = client.post(
+                "/api/order",
+                json={
+                    "side": "SELL",
+                    "order_type": "LIMIT",
+                    "price": 10000,
+                    "qty": 20,
+                    "session_id": "alice",
+                },
+            )
+            assert r_alice.status_code == 200
+            r_bob = client.post(
+                "/api/order",
+                json={
+                    "side": "BUY",
+                    "order_type": "MARKET",
+                    "qty": 20,
+                    "session_id": "bob",
+                },
+            )
+            assert r_bob.status_code == 200
+
+            def _drain_until_two_snapshots(ws: object) -> list[dict[str, object]]:
+                events: list[dict[str, object]] = []
+                snaps = 0
+                while snaps < 2:
+                    evt = ws.receive_json()  # type: ignore[attr-defined]
+                    events.append(evt)
+                    if evt["type"] == "book_snapshot":
+                        snaps += 1
+                return events
+
+            alice_events = _drain_until_two_snapshots(ws_alice)
+            bob_events = _drain_until_two_snapshots(ws_bob)
+
+            alice_private = [
+                e for e in alice_events if e["type"] in ("user_fill", "portfolio", "ack")
+            ]
+            bob_private = [
+                e for e in bob_events if e["type"] in ("user_fill", "portfolio", "ack")
+            ]
+
+            assert any(e["type"] == "user_fill" for e in alice_private)
+            assert any(e["type"] == "user_fill" for e in bob_private)
+            for e in alice_private:
+                if "session_id" in e:
+                    assert e["session_id"] == "alice"
+                if e["type"] == "user_fill":
+                    assert e["side"] == "Sell"
+            for e in bob_private:
+                if "session_id" in e:
+                    assert e["session_id"] == "bob"
+                if e["type"] == "user_fill":
+                    assert e["side"] == "Buy"
+
+
+def test_cancel_authorization_forbids_other_sessions_and_bot_orders(tmp_path: Path) -> None:
+    with _make_client(tmp_path) as client:
+        alice_order = client.post(
+            "/api/order",
+            json={
+                "side": "BUY",
+                "order_type": "LIMIT",
+                "price": 9950,
+                "qty": 10,
+                "session_id": "alice",
+            },
+        )
+        assert alice_order.status_code == 200
+        alice_oid = alice_order.json()["ack"]["order_id"]
+
+        # Bob cannot cancel Alice's order
+        bob_cancel = client.post(
+            "/api/cancel", json={"order_id": alice_oid, "session_id": "bob"}
+        )
+        assert bob_cancel.status_code == 403
+
+        # Bob cannot cancel an unknown/bot order ID
+        bot_cancel = client.post(
+            "/api/cancel", json={"order_id": 999999, "session_id": "bob"}
+        )
+        assert bot_cancel.status_code == 403
+
+        # Alice can cancel her own order
+        alice_cancel = client.post(
+            "/api/cancel", json={"order_id": alice_oid, "session_id": "alice"}
+        )
+        assert alice_cancel.status_code == 200
+        assert alice_cancel.json()["accepted"] is True
+
+
+def test_buying_power_and_reserved_cash_enforcement(tmp_path: Path) -> None:
+    with _make_client(tmp_path) as client:
+        # 2,000 shares @ $100.00 = $200,000 > $100,000 initial cash -> rejected
+        over_cash = client.post(
+            "/api/order",
+            json={
+                "side": "BUY",
+                "order_type": "LIMIT",
+                "price": 10000,
+                "qty": 2000,
+                "session_id": "bp-user",
+            },
+        )
+        assert over_cash.status_code == 400
+        assert over_cash.json()["detail"]["reason"] == "InsufficientBuyingPower"
+
+        # 600 shares @ $100.00 = $60,000 accepted -> reserves $60,000
+        first_buy = client.post(
+            "/api/order",
+            json={
+                "side": "BUY",
+                "order_type": "LIMIT",
+                "price": 10000,
+                "qty": 600,
+                "session_id": "bp-user",
+            },
+        )
+        assert first_buy.status_code == 200
+        assert first_buy.json()["portfolio"]["buying_power"] == pytest.approx(40_000.0)
+
+        # 500 more shares @ $100.00 = $50,000 > $40,000 remaining buying power -> rejected
+        second_over = client.post(
+            "/api/order",
+            json={
+                "side": "BUY",
+                "order_type": "LIMIT",
+                "price": 10000,
+                "qty": 500,
+                "session_id": "bp-user",
+            },
+        )
+        assert second_over.status_code == 400
+
+        # 400 shares @ $100.00 = $40,000 fits remaining buying power -> accepted
+        second_ok = client.post(
+            "/api/order",
+            json={
+                "side": "BUY",
+                "order_type": "LIMIT",
+                "price": 10000,
+                "qty": 400,
+                "session_id": "bp-user",
+            },
+        )
+        assert second_ok.status_code == 200
+        assert second_ok.json()["portfolio"]["buying_power"] == pytest.approx(0.0)
+
+        # Excessive short sell ($500,000 > $100,000 equity) -> rejected
+        over_short = client.post(
+            "/api/order",
+            json={
+                "side": "SELL",
+                "order_type": "LIMIT",
+                "price": 10000,
+                "qty": 5000,
+                "session_id": "bp-user",
+            },
+        )
+        assert over_short.status_code == 400
+
+
+def test_per_session_reset_preserves_other_sessions_and_global_reset_clears_all(
+    tmp_path: Path,
+) -> None:
+    with _make_client(tmp_path) as client:
+        a_resp = client.post(
+            "/api/order",
+            json={
+                "side": "BUY",
+                "order_type": "LIMIT",
+                "price": 9950,
+                "qty": 15,
+                "session_id": "alice",
+            },
+        )
+        b_resp = client.post(
+            "/api/order",
+            json={
+                "side": "SELL",
+                "order_type": "LIMIT",
+                "price": 10050,
+                "qty": 25,
+                "session_id": "bob",
+            },
+        )
+        assert a_resp.status_code == 200
+        assert b_resp.status_code == 200
+
+        # Resetting Alice only cancels Alice's open order and preserves Bob's
+        reset_alice = client.post("/api/reset", params={"session_id": "alice"})
+        assert reset_alice.status_code == 200
+        assert reset_alice.json()["scope"] == "session"
+        assert reset_alice.json()["cancelled_orders"] == 1
+        assert reset_alice.json()["portfolio"]["open_orders"] == []
+
+        bob_state = client.get("/api/state", params={"session_id": "bob"}).json()
+        assert len(bob_state["portfolio"]["open_orders"]) == 1
+        assert bob_state["book_snapshot"]["bids"] == []
+        assert any(lvl[0] == 10050 and lvl[1] == 25 for lvl in bob_state["book_snapshot"]["asks"])
+
+        # Global reset clears the exchange and all sessions
+        reset_all = client.post(
+            "/api/reset", params={"session_id": "alice", "reset_exchange": "true"}
+        )
+        assert reset_all.status_code == 200
+        assert reset_all.json()["scope"] == "exchange"
+        bob_after = client.get("/api/state", params={"session_id": "bob"}).json()
+        assert bob_after["portfolio"]["open_orders"] == []
+        assert bob_after["book_snapshot"]["asks"] == []
