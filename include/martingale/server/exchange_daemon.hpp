@@ -136,6 +136,16 @@ public:
             out.push_back(format_stats());
         } else if (*cmd == "reset") {
             handle_reset(out);
+        } else if (*cmd == "pause_ticks") {
+            ticks_paused_ = true;
+            out.push_back(format_ack("pause_ticks", 0U, "", "Paused",
+                                     engine_->next_sequence_number() - 1U));
+            out.push_back(format_book_snapshot());
+        } else if (*cmd == "resume_ticks") {
+            ticks_paused_ = false;
+            out.push_back(format_ack("resume_ticks", 0U, "", "Resumed",
+                                     engine_->next_sequence_number() - 1U));
+            out.push_back(format_book_snapshot());
         } else if (*cmd == "tick") {
             return step_bots();
         } else {
@@ -204,6 +214,7 @@ public:
     [[nodiscard]] std::size_t wal_commands_replayed() const noexcept {
         return wal_commands_replayed_;
     }
+    [[nodiscard]] bool ticks_paused() const noexcept { return ticks_paused_; }
 
 private:
     struct JsonObject {
@@ -646,6 +657,7 @@ private:
         last_tick_latency_ns_ = 0U;
         recovered_from_wal_ = false;
         wal_commands_replayed_ = 0U;
+        ticks_paused_ = false;
         rng_.seed(config_.seed);
         rebuild_agents_for_regime(regime_);
 
@@ -1061,6 +1073,7 @@ private:
     std::uint64_t last_tick_latency_ns_{0U};
     bool recovered_from_wal_{false};
     std::size_t wal_commands_replayed_{0U};
+    bool ticks_paused_{false};
 };
 
 }  // namespace martingale

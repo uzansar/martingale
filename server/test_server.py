@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -295,6 +296,75 @@ def test_snapshot_command_ignores_unsolicited_tick_snapshots(
         try:
             resp = await bridge.send_command({"cmd": "snapshot"}, wait_for=("book_snapshot",))
             assert resp["sequence"] == 11
+        finally:
+            await bridge.stop()
+
+    asyncio.run(_exercise())
+
+
+def test_crash_replay_parity_under_live_ticks(tmp_path: Path) -> None:
+    app = create_app(wal_path=tmp_path / "live_ticks_wal.jrn", tick_ms=25, seed=2026, depth=10)
+    with TestClient(app) as client:
+        time.sleep(0.2)
+        order_resp = client.post(
+            "/api/order",
+            json={"side": "BUY", "order_type": "LIMIT", "price": 9950, "qty": 20},
+        )
+        assert order_resp.status_code == 200
+
+        for _ in range(2):
+            time.sleep(0.15)
+            replay = client.post("/api/crash-replay")
+            assert replay.status_code == 200
+            proof = replay.json()
+            assert proof["ok"] is True
+            assert proof["recovered_from_wal"] is True
+            assert proof["parity"] is True
+            assert proof["post_recovery_sequence"] == proof["pre_crash_sequence"]
+
+
+def test_unexpected_daemon_crash_auto_restarts_and_recovers(tmp_path: Path) -> None:
+    async def _exercise() -> None:
+        bridge = ExchangeBridge(
+            wal_path=tmp_path / "auto_restart_wal.jrn", tick_ms=0, seed=2026, depth=10
+        )
+        await bridge.start()
+        try:
+            ack = await bridge.send_command(
+                {
+                    "cmd": "submit_order",
+                    "side": "BUY",
+                    "order_type": "LIMIT",
+                    "price": 9950,
+                    "qty": 10,
+                    "client_order_id": "survive-auto-restart",
+                },
+                wait_for=("ack", "reject"),
+                wait_for_snapshot_after_ack=True,
+            )
+            assert ack["type"] == "ack"
+            assert bridge._proc is not None
+            old_pid = bridge._proc.pid
+
+            bridge._proc.kill()
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                if (
+                    bridge.is_running
+                    and bridge._proc is not None
+                    and bridge._proc.pid != old_pid
+                    and bridge._startup_ready.is_set()
+                ):
+                    break
+                await asyncio.sleep(0.05)
+
+            assert bridge.is_running
+            assert bridge._proc is not None and bridge._proc.pid != old_pid
+            assert bridge.latest_stats is not None
+            assert bridge.latest_stats["recovered_from_wal"] is True
+
+            snap = await bridge.send_command({"cmd": "snapshot"}, wait_for=("book_snapshot",))
+            assert any(level[0] == 9950 and level[1] == 10 for level in snap["bids"])
         finally:
             await bridge.stop()
 

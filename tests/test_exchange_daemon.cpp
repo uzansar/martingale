@@ -473,4 +473,23 @@ TEST(ExchangeDaemonTest, EchoesReqIdAcrossCommandEventsAndNotOnUnsolicitedTicks)
     }
 }
 
+TEST(ExchangeDaemonTest, PauseAndResumeTicksTogglePausedFlagAndEmitBookSnapshot) {
+    ExchangeDaemon daemon;
+    EXPECT_FALSE(daemon.ticks_paused());
+
+    const auto pause_out =
+        daemon.handle_command_line(R"({"cmd":"pause_ticks","req_id":"p1"})");
+    EXPECT_TRUE(daemon.ticks_paused());
+    EXPECT_TRUE(contains_substr(pause_out, R"("type":"ack","cmd":"pause_ticks")"));
+    EXPECT_TRUE(contains_substr(pause_out, R"("status":"Paused")"));
+    EXPECT_TRUE(contains_substr(pause_out, R"("type":"book_snapshot")"));
+
+    const auto resume_out =
+        daemon.handle_command_line(R"({"cmd":"resume_ticks","req_id":"r1"})");
+    EXPECT_FALSE(daemon.ticks_paused());
+    EXPECT_TRUE(contains_substr(resume_out, R"("type":"ack","cmd":"resume_ticks")"));
+    EXPECT_TRUE(contains_substr(resume_out, R"("status":"Resumed")"));
+    EXPECT_TRUE(contains_substr(resume_out, R"("type":"book_snapshot")"));
+}
+
 }  // namespace martingale::tests

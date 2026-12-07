@@ -80,6 +80,9 @@ class ExchangeBridge:
         self._proc: asyncio.subprocess.Process | None = None
         self._reader_task: asyncio.Task[None] | None = None
         self._stderr_task: asyncio.Task[None] | None = None
+        self._supervisor_task: asyncio.Task[None] | None = None
+        self._stopping: bool = False
+        self._restarting: bool = False
         self._cmd_lock = asyncio.Lock()
         self._lifecycle_lock = asyncio.Lock()
         self._startup_ready = asyncio.Event()
@@ -115,6 +118,7 @@ class ExchangeBridge:
                 pass
 
     async def start(self) -> None:
+        self._stopping = False
         self._startup_ready.clear()
         self.latest_snapshot = None
         self.latest_stats = None
@@ -136,10 +140,19 @@ class ExchangeBridge:
         try:
             await asyncio.wait_for(self._startup_ready.wait(), timeout=10.0)
         except Exception:
+            self._stopping = True
             await self.stop()
             raise
 
     async def stop(self) -> None:
+        self._stopping = True
+        if (
+            self._supervisor_task is not None
+            and self._supervisor_task is not asyncio.current_task()
+        ):
+            await self._cancel_task(self._supervisor_task)
+            self._supervisor_task = None
+
         if self._proc is not None and self._proc.returncode is None:
             if self._proc.stdin is not None:
                 try:
@@ -195,46 +208,71 @@ class ExchangeBridge:
                 self._pending_ack = None
                 self._wait_for_trailing_snapshot = False
 
+    async def _retrack_open_orders(self) -> None:
+        for account in list(self.portfolio._accounts.values()):
+            for order in list(account.open_orders.values()):
+                try:
+                    await self.send_command(
+                        {
+                            "cmd": "track_user_order",
+                            "order_id": int(order["order_id"]),
+                            "client_order_id": str(order.get("client_order_id", "")),
+                        },
+                        wait_for=("ack", "reject"),
+                    )
+                except Exception:
+                    logger.warning("Failed re-tracking open order %s after restart", order.get("order_id"))
+
     async def crash_and_replay(self) -> dict[str, Any]:
         async with self._lifecycle_lock:
-            pre_snap = await self.send_command({"cmd": "snapshot"}, wait_for=("book_snapshot",))
-            pre_bids = pre_snap.get("bids", [])
-            pre_asks = pre_snap.get("asks", [])
-            pre_seq = pre_snap.get("sequence")
+            self._restarting = True
+            try:
+                await self.send_command(
+                    {"cmd": "pause_ticks"},
+                    wait_for=("ack", "reject"),
+                    wait_for_snapshot_after_ack=True,
+                )
+                pre_snap = dict(self.latest_snapshot or {})
+                pre_bids = pre_snap.get("bids", [])
+                pre_asks = pre_snap.get("asks", [])
+                pre_seq = pre_snap.get("sequence")
 
-            if self._proc is not None and self._proc.returncode is None:
-                try:
-                    self._proc.kill()
-                except ProcessLookupError:
-                    pass
-                await self._proc.wait()
+                if self._proc is not None and self._proc.returncode is None:
+                    try:
+                        self._proc.kill()
+                    except ProcessLookupError:
+                        pass
+                    await self._proc.wait()
 
-            await self._cancel_task(self._reader_task)
-            await self._cancel_task(self._stderr_task)
-            self._reader_task = None
-            self._stderr_task = None
-            self._proc = None
+                await self._cancel_task(self._reader_task)
+                await self._cancel_task(self._stderr_task)
+                self._reader_task = None
+                self._stderr_task = None
+                self._proc = None
 
-            await self.start()
+                await self.start()
+                await self._retrack_open_orders()
 
-            post_snap = self.latest_snapshot or {}
-            post_stats = self.latest_stats or {}
-            parity = (
-                pre_bids == post_snap.get("bids", [])
-                and pre_asks == post_snap.get("asks", [])
-                and pre_seq == post_snap.get("sequence")
-            )
-            recovered = bool(post_stats.get("recovered_from_wal", False))
-            result = {
-                "ok": recovered and parity,
-                "recovered_from_wal": recovered,
-                "wal_commands_replayed": int(post_stats.get("wal_commands_replayed", 0)),
-                "parity": parity,
-                "pre_crash_sequence": pre_seq,
-                "post_recovery_sequence": post_snap.get("sequence"),
-            }
-            self._broadcast({"type": "crash_replay", **result})
-            return result
+                post_snap = self.latest_snapshot or {}
+                post_stats = self.latest_stats or {}
+                parity = (
+                    pre_bids == post_snap.get("bids", [])
+                    and pre_asks == post_snap.get("asks", [])
+                    and pre_seq == post_snap.get("sequence")
+                )
+                recovered = bool(post_stats.get("recovered_from_wal", False))
+                result = {
+                    "ok": recovered and parity,
+                    "recovered_from_wal": recovered,
+                    "wal_commands_replayed": int(post_stats.get("wal_commands_replayed", 0)),
+                    "parity": parity,
+                    "pre_crash_sequence": pre_seq,
+                    "post_recovery_sequence": post_snap.get("sequence"),
+                }
+                self._broadcast({"type": "crash_replay", **result})
+                return result
+            finally:
+                self._restarting = False
 
     @asynccontextmanager
     async def subscribe(self) -> AsyncIterator[asyncio.Queue[dict[str, Any]]]:
@@ -340,5 +378,50 @@ class ExchangeBridge:
                 self._pending_future.set_exception(
                     RuntimeError("Exchange engine daemon exited unexpectedly")
                 )
+            if not self._stopping and not self._restarting:
+                logger.error("martingale_server exited unexpectedly; scheduling restart")
+                if self._supervisor_task is None or self._supervisor_task.done():
+                    self._supervisor_task = asyncio.create_task(self._restart_after_crash())
         except asyncio.CancelledError:
             raise
+
+    async def _restart_after_crash(self) -> None:
+        try:
+            async with self._lifecycle_lock:
+                if self._stopping or self.is_running:
+                    return
+                if self._proc is not None:
+                    try:
+                        await self._proc.wait()
+                    except ProcessLookupError:
+                        pass
+                await self._cancel_task(self._stderr_task)
+                self._reader_task = None
+                self._stderr_task = None
+                self._proc = None
+
+                for delay in (0.05, 0.2, 0.5, 1.0, 2.0):
+                    if self._stopping:
+                        return
+                    try:
+                        await self.start()
+                        await self._retrack_open_orders()
+                        self._broadcast(
+                            {
+                                "type": "engine_restarted",
+                                "recovered_from_wal": bool(
+                                    (self.latest_stats or {}).get("recovered_from_wal", False)
+                                ),
+                            }
+                        )
+                        return
+                    except Exception:
+                        logger.exception(
+                            "Failed restarting martingale_server; retrying in %.2fs", delay
+                        )
+                        await asyncio.sleep(delay)
+        except asyncio.CancelledError:
+            raise
+        finally:
+            if self._supervisor_task is asyncio.current_task():
+                self._supervisor_task = None
