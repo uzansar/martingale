@@ -100,6 +100,24 @@ def create_app(
 
     @fastapi_app.post("/api/order")
     async def submit_order(req: OrderRequest) -> dict[str, Any]:
+        ok, reason_msg = bridge.portfolio.check_buying_power(
+            req.session_id,
+            req.side,
+            req.order_type,
+            req.price,
+            req.qty,
+            bridge.current_mid_ticks(),
+        )
+        if not ok:
+            raise HTTPException(
+                status_code=400,
+                detail={
+                    "accepted": False,
+                    "reason": "InsufficientBuyingPower",
+                    "message": reason_msg,
+                },
+            )
+
         client_order_id = req.client_order_id or f"ord-{uuid4().hex[:10]}"
         bridge.portfolio.register_pending_order(
             client_order_id=client_order_id,
@@ -119,8 +137,15 @@ def create_app(
         if req.order_type == "LIMIT":
             cmd["price"] = req.price
 
-        resp = await bridge.send_command(cmd, wait_for=("ack", "reject"))
+        try:
+            resp = await bridge.send_command(
+                cmd, wait_for=("ack", "reject"), wait_for_snapshot_after_ack=True
+            )
+        except Exception:
+            bridge.portfolio.on_order_rejected(client_order_id)
+            raise
         if resp.get("type") == "reject":
+            bridge.portfolio.on_order_rejected(client_order_id)
             raise HTTPException(
                 status_code=400,
                 detail={
@@ -138,9 +163,20 @@ def create_app(
 
     @fastapi_app.post("/api/cancel")
     async def cancel_order(req: CancelRequest) -> dict[str, Any]:
+        if not bridge.portfolio.owns_order(req.session_id, req.order_id):
+            raise HTTPException(
+                status_code=403,
+                detail={
+                    "accepted": False,
+                    "reason": "Forbidden",
+                    "order_id": req.order_id,
+                },
+            )
+
         resp = await bridge.send_command(
             {"cmd": "cancel_order", "order_id": req.order_id},
             wait_for=("ack", "reject"),
+            wait_for_snapshot_after_ack=True,
         )
         if resp.get("type") == "reject":
             raise HTTPException(
@@ -163,6 +199,7 @@ def create_app(
         resp = await bridge.send_command(
             {"cmd": "set_regime", "regime": req.regime},
             wait_for=("ack", "reject"),
+            wait_for_snapshot_after_ack=True,
         )
         if resp.get("type") == "reject":
             raise HTTPException(status_code=400, detail=resp)
@@ -173,12 +210,37 @@ def create_app(
         return await bridge.crash_and_replay()
 
     @fastapi_app.post("/api/reset")
-    async def reset_exchange(session_id: str = "default") -> dict[str, Any]:
-        resp = await bridge.send_command({"cmd": "reset"}, wait_for=("ack", "reject"))
-        bridge.portfolio.reset()
+    async def reset_exchange(
+        session_id: str = "default", reset_exchange: bool = False
+    ) -> dict[str, Any]:
+        if reset_exchange:
+            resp = await bridge.send_command(
+                {"cmd": "reset"}, wait_for=("ack", "reject"), wait_for_snapshot_after_ack=True
+            )
+            bridge.portfolio.reset()
+            return {
+                "ok": resp.get("type") == "ack",
+                "scope": "exchange",
+                "ack": resp,
+                "portfolio": bridge.portfolio.snapshot(session_id, bridge.current_mid_ticks()),
+            }
+
+        cancelled_count = 0
+        for oid in bridge.portfolio.open_order_ids(session_id):
+            resp = await bridge.send_command(
+                {"cmd": "cancel_order", "order_id": oid},
+                wait_for=("ack", "reject"),
+                wait_for_snapshot_after_ack=True,
+            )
+            if resp.get("type") == "ack":
+                cancelled_count += 1
+        bridge.portfolio.reset_session(session_id)
+        bridge.notify_portfolio(session_id)
         return {
-            "ok": resp.get("type") == "ack",
-            "ack": resp,
+            "ok": True,
+            "scope": "session",
+            "session_id": session_id,
+            "cancelled_orders": cancelled_count,
             "portfolio": bridge.portfolio.snapshot(session_id, bridge.current_mid_ticks()),
         }
 
@@ -186,7 +248,7 @@ def create_app(
     async def market_ws(websocket: WebSocket, session_id: str = "default") -> None:
         await websocket.accept()
         try:
-            async with bridge.subscribe() as queue:
+            async with bridge.subscribe(session_id) as queue:
                 if bridge.latest_snapshot is not None:
                     await websocket.send_json(bridge.latest_snapshot)
                 if bridge.latest_stats is not None:

@@ -124,10 +124,16 @@ class PaperAccount:
         else:
             unrealized_pnl = 0.0
         equity = self.cash + self.position * mark_price
+        reserved_buy_cash = sum(
+            (int(o["price"]) * TICK_SIZE) * int(o["remaining_qty"])
+            for o in self.open_orders.values()
+            if o["side"] == "BUY" and o.get("price") is not None
+        )
 
         return {
             "session_id": self.session_id,
             "cash": round(self.cash, 2),
+            "buying_power": round(max(0.0, self.cash - reserved_buy_cash), 2),
             "position": self.position,
             "avg_entry_price": round(self.avg_entry_price, 4),
             "mark_price": round(mark_price, 4),
@@ -164,16 +170,74 @@ class PortfolioManager:
             "qty": qty,
         }
 
-    def on_order_ack(self, ack_event: dict[str, Any]) -> None:
+    def owns_order(self, session_id: str, order_id: int) -> bool:
+        return self._order_sessions.get(order_id) == session_id
+
+    def open_order_ids(self, session_id: str) -> list[int]:
+        return list(self.get_account(session_id).open_orders.keys())
+
+    def check_buying_power(
+        self,
+        session_id: str,
+        side: str,
+        order_type: str,
+        price: int | None,
+        qty: int,
+        mid_ticks: int | None = None,
+    ) -> tuple[bool, str]:
+        account = self.get_account(session_id)
+        if order_type == "LIMIT" and price is not None:
+            est_price = price * TICK_SIZE
+        elif mid_ticks is not None and mid_ticks > 0:
+            est_price = mid_ticks * TICK_SIZE
+        else:
+            est_price = 100.0
+
+        if side == "BUY":
+            reserved_buy_cash = sum(
+                (int(o["price"]) * TICK_SIZE) * int(o["remaining_qty"])
+                for o in account.open_orders.values()
+                if o["side"] == "BUY" and o.get("price") is not None
+            )
+            available_cash = account.cash - reserved_buy_cash
+            required = est_price * qty
+            if required > available_cash + 1e-9:
+                return (
+                    False,
+                    f"Insufficient buying power: need ${required:,.2f}, "
+                    f"available ${max(0.0, available_cash):,.2f}",
+                )
+            return True, ""
+
+        reserved_sell_qty = sum(
+            int(o["remaining_qty"])
+            for o in account.open_orders.values()
+            if o["side"] == "SELL"
+        )
+        projected_pos = account.position - reserved_sell_qty - qty
+        if projected_pos < 0:
+            mark_price = (mid_ticks * TICK_SIZE) if mid_ticks is not None else est_price
+            equity = account.cash + account.position * mark_price
+            short_notional = abs(projected_pos) * est_price
+            if short_notional > max(0.0, equity) + 1e-9:
+                return (
+                    False,
+                    f"Insufficient margin for short exposure: projected ${short_notional:,.2f}, "
+                    f"equity ${max(0.0, equity):,.2f}",
+                )
+        return True, ""
+
+    def on_order_ack(self, ack_event: dict[str, Any]) -> str | None:
         cmd = str(ack_event.get("cmd", ""))
         order_id = int(ack_event.get("order_id", 0))
         if cmd == "submit_order" and order_id > 0:
             cid = str(ack_event.get("client_order_id", ""))
             meta = self._pending_meta.pop(cid, None)
             if meta is None:
-                return
+                return None
+            sid = str(meta["session_id"])
             self.on_order_accepted(
-                session_id=str(meta["session_id"]),
+                session_id=sid,
                 order_id=order_id,
                 client_order_id=cid,
                 side=str(meta["side"]),
@@ -182,8 +246,19 @@ class PortfolioManager:
                 qty=int(meta["qty"]),
                 status=str(ack_event.get("status", "New")),
             )
+            return sid
         elif cmd == "cancel_order" and order_id > 0:
+            sid = self._order_sessions.get(order_id)
             self.on_order_cancelled(order_id)
+            return sid
+        return None
+
+    def on_order_rejected(self, client_order_id: str) -> str | None:
+        if client_order_id:
+            meta = self._pending_meta.pop(client_order_id, None)
+            if meta is not None:
+                return str(meta["session_id"])
+        return None
 
     def get_account(self, session_id: str = "default") -> PaperAccount:
         if session_id not in self._accounts:
@@ -229,6 +304,14 @@ class PortfolioManager:
     def snapshot(self, session_id: str = "default", mid_ticks: int | None = None) -> dict[str, Any]:
         return self.get_account(session_id).snapshot(mid_ticks)
 
+    def reset_session(self, session_id: str) -> None:
+        self._accounts[session_id] = PaperAccount(session_id=session_id)
+        for oid in [k for k, v in self._order_sessions.items() if v == session_id]:
+            self._order_sessions.pop(oid, None)
+        for cid in [k for k, v in self._pending_meta.items() if v.get("session_id") == session_id]:
+            self._pending_meta.pop(cid, None)
+
     def reset(self) -> None:
         self._accounts.clear()
         self._order_sessions.clear()
+        self._pending_meta.clear()

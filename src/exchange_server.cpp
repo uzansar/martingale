@@ -136,8 +136,9 @@ int main(int argc, char* argv[]) {
                          std::chrono::milliseconds(opts.tick_ms);
 
         while (g_stop_requested == 0 && !stdin_eof) {
+            const bool ticks_active = (opts.tick_ms > 0U && !daemon.ticks_paused());
             int timeout_ms = -1;
-            if (opts.tick_ms > 0U) {
+            if (ticks_active) {
                 const auto now = std::chrono::steady_clock::now();
                 const auto remaining_ms =
                     std::chrono::duration_cast<std::chrono::milliseconds>(next_tick - now).count();
@@ -218,12 +219,15 @@ int main(int argc, char* argv[]) {
                 }
             }
 
-            if (opts.tick_ms > 0U) {
+            if (opts.tick_ms > 0U && !daemon.ticks_paused()) {
                 const auto now = std::chrono::steady_clock::now();
                 if (now >= next_tick) {
                     emit_lines(daemon.step_bots());
                     next_tick = now + std::chrono::milliseconds(opts.tick_ms);
                 }
+            } else if (opts.tick_ms > 0U) {
+                next_tick = std::chrono::steady_clock::now() +
+                            std::chrono::milliseconds(opts.tick_ms);
             }
         }
         return 0;
