@@ -336,6 +336,8 @@ class ExchangeBridge:
                 msg_type = str(event.get("type", ""))
                 if msg_type == "ack":
                     self.portfolio.on_order_ack(event)
+                elif msg_type == "reject":
+                    self.portfolio.on_order_rejected(str(event.get("client_order_id", "")))
                 elif msg_type == "book_snapshot":
                     self.latest_snapshot = event
                 elif msg_type == "stats":

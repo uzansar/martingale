@@ -369,3 +369,91 @@ def test_unexpected_daemon_crash_auto_restarts_and_recovers(tmp_path: Path) -> N
             await bridge.stop()
 
     asyncio.run(_exercise())
+
+
+def test_pending_meta_cleared_on_reject_exception_and_reset(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    app = create_app(wal_path=tmp_path / "pending_meta_wal.jrn", tick_ms=0, seed=2026, depth=10)
+    with TestClient(app) as client:
+        bridge = app.state.bridge
+
+        # 1. Real daemon reject in _read_loop() pops _pending_meta
+        async def _direct_reject() -> None:
+            bridge.portfolio.register_pending_order(
+                client_order_id="bad-px",
+                session_id="s1",
+                side="BUY",
+                order_type="LIMIT",
+                price=0,
+                qty=10,
+            )
+            resp = await bridge.send_command(
+                {
+                    "cmd": "submit_order",
+                    "side": "BUY",
+                    "order_type": "LIMIT",
+                    "price": 0,
+                    "qty": 10,
+                    "client_order_id": "bad-px",
+                },
+                wait_for=("ack", "reject"),
+            )
+            assert resp["type"] == "reject"
+            assert bridge.portfolio._pending_meta == {}
+
+        client.portal.call(_direct_reject)
+
+        # 2. HTTP /api/order reject pops _pending_meta
+        orig_send = bridge.send_command
+
+        async def _fake_reject(*args: object, **kwargs: object) -> dict[str, object]:
+            return {"type": "reject", "reason": "BookFull", "client_order_id": "rej-1"}
+
+        monkeypatch.setattr(bridge, "send_command", _fake_reject)
+        rej_resp = client.post(
+            "/api/order",
+            json={
+                "side": "BUY",
+                "order_type": "LIMIT",
+                "price": 10000,
+                "qty": 10,
+                "client_order_id": "rej-1",
+            },
+        )
+        assert rej_resp.status_code == 400
+        assert bridge.portfolio._pending_meta == {}
+
+        # 3. HTTP /api/order send_command exception pops _pending_meta
+        async def _fake_boom(*args: object, **kwargs: object) -> dict[str, object]:
+            raise RuntimeError("daemon down")
+
+        monkeypatch.setattr(bridge, "send_command", _fake_boom)
+        with pytest.raises(RuntimeError, match="daemon down"):
+            client.post(
+                "/api/order",
+                json={
+                    "side": "BUY",
+                    "order_type": "LIMIT",
+                    "price": 10000,
+                    "qty": 10,
+                    "client_order_id": "boom-1",
+                },
+            )
+        assert bridge.portfolio._pending_meta == {}
+
+        # 4. /api/reset clears any leftover _pending_meta
+        monkeypatch.setattr(bridge, "send_command", orig_send)
+        bridge.portfolio.register_pending_order(
+            client_order_id="stale-1",
+            session_id="s1",
+            side="BUY",
+            order_type="LIMIT",
+            price=10000,
+            qty=10,
+        )
+        assert "stale-1" in bridge.portfolio._pending_meta
+        reset_resp = client.post("/api/reset")
+        assert reset_resp.status_code == 200
+        assert bridge.portfolio._pending_meta == {}

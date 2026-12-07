@@ -185,6 +185,10 @@ class PortfolioManager:
         elif cmd == "cancel_order" and order_id > 0:
             self.on_order_cancelled(order_id)
 
+    def on_order_rejected(self, client_order_id: str) -> None:
+        if client_order_id:
+            self._pending_meta.pop(client_order_id, None)
+
     def get_account(self, session_id: str = "default") -> PaperAccount:
         if session_id not in self._accounts:
             self._accounts[session_id] = PaperAccount(session_id=session_id)
@@ -232,3 +236,4 @@ class PortfolioManager:
     def reset(self) -> None:
         self._accounts.clear()
         self._order_sessions.clear()
+        self._pending_meta.clear()

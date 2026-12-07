@@ -119,10 +119,15 @@ def create_app(
         if req.order_type == "LIMIT":
             cmd["price"] = req.price
 
-        resp = await bridge.send_command(
-            cmd, wait_for=("ack", "reject"), wait_for_snapshot_after_ack=True
-        )
+        try:
+            resp = await bridge.send_command(
+                cmd, wait_for=("ack", "reject"), wait_for_snapshot_after_ack=True
+            )
+        except Exception:
+            bridge.portfolio.on_order_rejected(client_order_id)
+            raise
         if resp.get("type") == "reject":
+            bridge.portfolio.on_order_rejected(client_order_id)
             raise HTTPException(
                 status_code=400,
                 detail={
