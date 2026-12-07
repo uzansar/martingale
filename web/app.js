@@ -498,20 +498,42 @@
   });
 
   els.resetBtn.addEventListener("click", async () => {
+    els.resetBtn.disabled = true;
     try {
       const res = await fetch("/api/reset", { method: "POST" });
       const data = await res.json();
-      state.trades = [];
+      if (!res.ok) {
+        showToast(`Reset failed: ${data.detail?.reason || res.statusText}`, true);
+        return;
+      }
       state.midHistory = [];
       state.fillMarkers = [];
+      state.lastChartTime = 0;
       state.priceEditedByUser = false;
-      renderTrades();
+      if (tvSeries) {
+        tvSeries.setData([]);
+        if (typeof tvSeries.setMarkers === "function") {
+          tvSeries.setMarkers([]);
+        }
+      } else {
+        drawFallbackCanvas();
+      }
+      if (data.scope === "exchange") {
+        state.trades = [];
+        renderTrades();
+      }
       if (data.portfolio) {
         renderPortfolio(data.portfolio);
       }
-      showToast("Exchange & paper account reset to $100,000.00");
+      showToast(
+        data.scope === "exchange"
+          ? "Exchange & paper account reset to $100,000.00"
+          : "Paper account reset to $100,000.00"
+      );
     } catch (err) {
       showToast(`Reset error: ${err.message}`, true);
+    } finally {
+      els.resetBtn.disabled = false;
     }
   });
 
