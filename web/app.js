@@ -435,8 +435,9 @@
 
   els.openOrdersBody.addEventListener("click", async (evt) => {
     const btn = evt.target.closest(".cancel-btn");
-    if (!btn) return;
+    if (!btn || btn.disabled) return;
     const orderId = Number(btn.dataset.cancelId);
+    btn.disabled = true;
     try {
       const res = await fetch("/api/cancel", {
         method: "POST",
@@ -455,10 +456,13 @@
       showToast(`Cancelled order #${orderId}`);
     } catch (err) {
       showToast(`Cancel error: ${err.message}`, true);
+    } finally {
+      btn.disabled = false;
     }
   });
 
   els.submitBtn.addEventListener("click", async () => {
+    if (els.submitBtn.disabled) return;
     const qty = Math.round(Number(els.orderQty.value || 0));
     const payload = {
       side: state.side,
@@ -469,6 +473,7 @@
     if (state.orderType === "LIMIT") {
       payload.price = Math.round(Number(els.orderPrice.value || 0) * 100);
     }
+    els.submitBtn.disabled = true;
     try {
       const res = await fetch("/api/order", {
         method: "POST",
@@ -488,6 +493,8 @@
       showToast(`${state.side} ${state.orderType} #${ack.order_id} (${ack.status})`);
     } catch (err) {
       showToast(`Order error: ${err.message}`, true);
+    } finally {
+      els.submitBtn.disabled = false;
     }
   });
 
@@ -595,13 +602,7 @@
     }
   }
 
-  async function bootstrap() {
-    initChart();
-    updateTicketUI();
-    if (els.sessionBadge) {
-      els.sessionBadge.textContent = `SESSION ${SESSION_ID.slice(0, 12)}`;
-    }
-
+  async function fetchState() {
     try {
       const res = await fetch(`/api/state?session_id=${encodeURIComponent(SESSION_ID)}`);
       if (res.ok) {
@@ -617,15 +618,31 @@
     } catch {
       // Initial state will also arrive via WebSocket
     }
+  }
 
+  async function bootstrap() {
+    initChart();
+    updateTicketUI();
+    if (els.sessionBadge) {
+      els.sessionBadge.textContent = `SESSION ${SESSION_ID.slice(0, 12)}`;
+    }
+
+    await fetchState();
+
+    let wsReconnectAttempts = 0;
     function connectWs() {
       const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
       const ws = new WebSocket(
         `${proto}//${window.location.host}/ws/market?session_id=${encodeURIComponent(SESSION_ID)}`
       );
       ws.onopen = () => {
+        const isReconnect = wsReconnectAttempts > 0;
+        wsReconnectAttempts = 0;
         els.wsStatus.textContent = "CONNECTED";
         els.wsStatus.className = "badge badge-status status-connected";
+        if (isReconnect) {
+          fetchState();
+        }
       };
       ws.onmessage = (msg) => {
         try {
@@ -635,9 +652,11 @@
         }
       };
       ws.onclose = () => {
+        wsReconnectAttempts += 1;
         els.wsStatus.textContent = "RECONNECTING";
         els.wsStatus.className = "badge badge-status status-connecting";
-        setTimeout(connectWs, 1000);
+        const delayMs = Math.min(8000, 1000 * Math.pow(2, wsReconnectAttempts - 1));
+        setTimeout(connectWs, delayMs);
       };
     }
     connectWs();
