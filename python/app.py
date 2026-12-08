@@ -14,7 +14,10 @@ from plotly.subplots import make_subplots
 import polars as pl
 import streamlit as st
 
-from data_pipeline import MartingaleDataPipeline
+try:
+    from python.data_pipeline import MartingaleDataPipeline
+except ModuleNotFoundError:
+    from data_pipeline import MartingaleDataPipeline
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -135,8 +138,19 @@ def _windows_to_wsl_path(path: Path) -> str:
 
 def resolve_engine_command() -> tuple[list[str], bool]:
     """Resolves the martingale_experiments command prefix and whether WSL translation is needed."""
-    env_bin = os.environ.get("MARTINGALE_EXPERIMENTS_BIN")
+    env_bin = os.environ.get("MARTINGALE_EXPERIMENTS_BIN", "").strip()
     if env_bin:
+        if os.name == "nt":
+            if env_bin.startswith("/mnt/"):
+                return (["wsl", "-e", env_bin], True)
+            bin_path = Path(env_bin)
+            if bin_path.exists():
+                if bin_path.suffix.lower() != ".exe" and shutil.which("wsl"):
+                    return (["wsl", "-e", _windows_to_wsl_path(bin_path)], True)
+                return ([str(bin_path)], False)
+            raise FileNotFoundError(
+                f"MARTINGALE_EXPERIMENTS_BIN points to missing file: {bin_path}"
+            )
         bin_path = Path(env_bin)
         if not bin_path.exists():
             raise FileNotFoundError(
@@ -163,6 +177,7 @@ def resolve_engine_command() -> tuple[list[str], bool]:
 
 def run_live_simulation(
     params: dict[str, Any],
+    timeout: float = 60.0,
 ) -> tuple[pl.DataFrame, pl.DataFrame, pl.DataFrame, pl.DataFrame]:
     """Executes the C++20 matching engine in an isolated directory and returns Polars frames."""
     cmd_prefix, use_wsl = resolve_engine_command()
@@ -195,7 +210,14 @@ def run_live_simulation(
             "--export-dir",
             export_arg,
         ]
-        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        try:
+            proc = subprocess.run(
+                cmd, capture_output=True, text=True, check=False, timeout=timeout
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError(
+                f"C++ simulator timed out after {timeout:.0f}s"
+            ) from exc
         if proc.returncode != 0:
             raise RuntimeError(
                 f"C++ simulator failed (exit {proc.returncode}):\n{proc.stderr or proc.stdout}"
@@ -592,6 +614,16 @@ def _cached_live_simulation(
     )
 
 
+@st.cache_data(show_spinner=False)
+def _load_cached_sweeps(data_dir_str: str) -> pl.DataFrame:
+    return MartingaleDataPipeline(data_dir=Path(data_dir_str)).load_experiment_sweeps()
+
+
+@st.cache_data(show_spinner=False)
+def _load_cached_benchmarks(data_dir_str: str) -> pl.DataFrame:
+    return MartingaleDataPipeline(data_dir=Path(data_dir_str)).load_benchmarks()
+
+
 def render_app() -> None:
     st.set_page_config(
         page_title="Martingale Exchange — Live Microstructure Simulator",
@@ -730,12 +762,10 @@ def render_app() -> None:
                 st.dataframe(summary_df.to_pandas(), use_container_width=True)
                 st.dataframe(trades_df.head(50).to_pandas(), use_container_width=True)
 
-    prebaked_pipeline = MartingaleDataPipeline(data_dir=DEFAULT_DATA_DIR)
-
     with tab_sweeps:
         sweeps_path = DEFAULT_DATA_DIR / "experiment_sweeps.csv"
         if sweeps_path.exists():
-            sweeps_df = prebaked_pipeline.load_experiment_sweeps()
+            sweeps_df = _load_cached_sweeps(str(DEFAULT_DATA_DIR))
             fig_inst, fig_spread, fig_mom = build_sweeps_figures(sweeps_df)
             st.plotly_chart(fig_inst, theme=None, use_container_width=True)
             c1, c2 = st.columns(2)
@@ -750,7 +780,7 @@ def render_app() -> None:
     with tab_bench:
         bench_path = DEFAULT_DATA_DIR / "benchmarks.json"
         if bench_path.exists():
-            bench_df = prebaked_pipeline.load_benchmarks()
+            bench_df = _load_cached_benchmarks(str(DEFAULT_DATA_DIR))
             st.plotly_chart(
                 build_benchmarks_figure(bench_df), theme=None, use_container_width=True
             )

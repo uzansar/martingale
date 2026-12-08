@@ -9,7 +9,10 @@ import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 import polars as pl
 
-from data_pipeline import MartingaleDataPipeline
+try:
+    from python.data_pipeline import MartingaleDataPipeline
+except ModuleNotFoundError:
+    from data_pipeline import MartingaleDataPipeline
 
 
 _WORKLOAD_ORDER = [

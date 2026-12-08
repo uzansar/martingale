@@ -245,3 +245,21 @@ def test_benchmark_figures_align_shuffled_workloads_and_include_stl_p99(tmp_path
     dash_traces = {t.name: t for t in dash_fig.data}
     assert "STL P99 (ns)" in dash_traces
     assert list(dash_traces["FlatOrderBook P50 (ns)"].y) == [25.0, 40.0, 35.0, 70.0]
+
+
+def test_resolve_engine_command_wraps_wsl_env_bin_and_package_imports(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import os
+    import python.app as pkg_app
+    import python.dashboard as pkg_dashboard
+    import python.data_pipeline as pkg_pipeline
+
+    assert pkg_app.MartingaleDataPipeline is pkg_pipeline.MartingaleDataPipeline
+    assert pkg_dashboard.MartingaleDataPipeline is pkg_pipeline.MartingaleDataPipeline
+
+    monkeypatch.setenv("MARTINGALE_EXPERIMENTS_BIN", "/mnt/c/tmp/martingale_experiments")
+    if os.name == "nt":
+        cmd, use_wsl = pkg_app.resolve_engine_command()
+        assert cmd == ["wsl", "-e", "/mnt/c/tmp/martingale_experiments"]
+        assert use_wsl is True
