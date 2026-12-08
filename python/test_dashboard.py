@@ -146,3 +146,60 @@ def test_streamlit_app_figure_builders_and_single_run_subprocess(
     assert live_trades.height > 20
     assert live_l2.height == 5
     assert live_summary.height == 1
+
+
+def test_pipeline_handles_empty_and_all_null_csvs_and_empty_benchmarks(tmp_path: Path) -> None:
+    (tmp_path / "sim_steps.csv").write_text(
+        "step_index,timestamp_ns,reference_mid_price,best_bid,best_bid_qty,"
+        "best_ask,best_ask_qty,mid_price,spread_ticks,l1_obi,trade_count,step_volume\n"
+        "0,1000000,10000,,0,,0,,,0.0,0,0\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "sim_trades.csv").write_text(
+        "trade_id,sequence_number,timestamp_ns,instrument_id,price,quantity,"
+        "aggressor_side,buyer_order_id,seller_order_id\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "sim_l2_depth.csv").write_text(
+        "md_sequence,timestamp_ns,instrument_id,side,level,price,quantity,order_count\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "experiment_sweeps.csv").write_text(
+        "experiment,sweep_param,sweep_value,num_steps,trade_count,total_volume,"
+        "mean_spread_ticks,mean_spread_bps,mean_l1_imbalance,mean_top3_imbalance,"
+        "vwap,realized_volatility_bps,trades_per_second,volume_per_second,"
+        "order_flow_imbalance,inst_executed_qty,inst_slippage_bps,"
+        "inst_permanent_impact_bps,inst_temporary_impact_bps\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "benchmarks.json").write_text('{"benchmarks": []}', encoding="utf-8")
+
+    p = MartingaleDataPipeline(data_dir=tmp_path)
+    steps = p.load_steps()
+    assert steps.height == 1
+    assert steps["spread_bps"].null_count() == 1
+    assert p.load_trades().is_empty()
+    assert p.load_l2_depth().is_empty()
+    assert p.summarize_l2_depth_profile().is_empty()
+    assert p.load_experiment_sweeps().is_empty()
+    bench = p.load_benchmarks()
+    assert bench.is_empty()
+    assert "speedup" in bench.columns
+
+    # Explicit total_snapshots denominator accounts for empty-book snapshots
+    l2_nonempty = pl.DataFrame(
+        {
+            "md_sequence": [1, 1],
+            "timestamp_ns": [1_000_000, 1_000_000],
+            "instrument_id": [1, 1],
+            "side": ["BUY", "SELL"],
+            "level": [0, 0],
+            "price": [9999.0, 10001.0],
+            "quantity": [100, 100],
+            "order_count": [1, 1],
+            "time_ms": [1.0, 1.0],
+        }
+    )
+    profile = p.summarize_l2_depth_profile(l2_df=l2_nonempty, total_snapshots=4)
+    assert profile["mean_bid_qty"].item() == pytest.approx(25.0)
+    assert profile["mean_ask_qty"].item() == pytest.approx(25.0)
