@@ -1,6 +1,6 @@
 # Market Microstructure Experiments & Empirical Findings
 
-> **Milestone 5 (Issues #20 & #21)** — Deterministic quantitative evaluation of market liquidity, bid-ask spread formation, realized volatility, and institutional market impact using `MartingaleSimulator` and `MicrostructureAnalyzer`.
+> **Milestone 5 (Issues #20 & #21)** — Deterministic quantitative evaluation of market liquidity, bid-ask spread formation, realized volatility, and institutional market impact using `MarketSimulator` and `MicrostructureAnalyzer`.
 
 ---
 

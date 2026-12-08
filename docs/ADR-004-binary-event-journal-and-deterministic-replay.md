@@ -15,9 +15,9 @@ In production electronic exchanges, post-trade auditing, crash recovery, and bug
 ## Decision
 
 1. **Sequential Binary Event Journal (`EventJournal`):**
-   - Persist every validated input command (`NewOrder`, `CancelOrder`) and emitted exchange event (`OrderAccepted`, `OrderCancelled`, `TradeExecuted`) as fixed-size records serialized into an explicit little-endian binary container prefixed by an `8`-byte magic header (`MTGLJRN1`).
+   - Persist every validated input command (`RegisterInstrument`, `SubmitOrder`, `CancelOrder`) and emitted exchange event (`OrderAccepted`, `OrderCancelled`, `TradeExecuted`) as `alignas(64)` trivially copyable `JournalRecord`s with zeroed-padding sanitization and flags (`kJournalFlagUserOrder`, `kJournalFlagGatewayRejected`), serialized into an explicit little-endian binary container prefixed by an `8`-byte magic header (`MTGLJRN1`) and supporting append-only WAL streaming via sentinel record count.
 2. **Stateless Deterministic Replay (`ReplayEngine`):**
-   - Deserializes the command stream cleanly into a fresh `OrderGateway` + `MatchingEngine` instance, re-executes commands in original sequence order, and asserts exact parity of emitted trades and resting L2 book state.
+   - Deserializes the command stream cleanly into a fresh `OrderGateway<BookType>` + `BasicMatchingEngine<BookType>` instance (supporting both `MatchingEngine` and `FastMatchingEngine`), re-executes commands in original sequence order, and asserts exact parity of emitted trades, event sequences, and resting L2 book state.
 3. **Concept-Constrained Outbound Feeds (`OrderBookLike`):**
    - `MarketDataPublisher` reads BBO and L2 depth through the C++20 `OrderBookLike` concept so both the STL baseline `OrderBook` and the optimized `FlatOrderBook` emit identical market data without virtual dispatch overhead.
 
