@@ -203,3 +203,45 @@ def test_pipeline_handles_empty_and_all_null_csvs_and_empty_benchmarks(tmp_path:
     profile = p.summarize_l2_depth_profile(l2_df=l2_nonempty, total_snapshots=4)
     assert profile["mean_bid_qty"].item() == pytest.approx(25.0)
     assert profile["mean_ask_qty"].item() == pytest.approx(25.0)
+
+
+def test_benchmark_figures_align_shuffled_workloads_and_include_stl_p99(tmp_path: Path) -> None:
+    import json
+
+    # Copy baseline CSVs and write a shuffled benchmarks.json where FlatOrderBook rows are reversed
+    for name in ("sim_steps.csv", "sim_trades.csv", "sim_l2_depth.csv", "experiment_sweeps.csv"):
+        (tmp_path / name).write_text((DATA_DIR / name).read_text(encoding="utf-8"), encoding="utf-8")
+
+    shuffled_benchmarks = {
+        "benchmarks": [
+            {"name": "BM_OrderBook_AddAndCancel", "iterations": 1, "items_per_second": 20e6, "P50_ns": 50.0, "P99_ns": 90.0},
+            {"name": "BM_FastMatchingEngine_MixedWorkload_10k", "iterations": 1, "items_per_second": 12e6, "P50_ns": 70.0, "P99_ns": 120.0},
+            {"name": "BM_MatchingEngine_RestingLimitOrders", "iterations": 1, "items_per_second": 10e6, "P50_ns": 80.0, "P99_ns": 140.0},
+            {"name": "BM_FastMatchingEngine_CrossingLimitOrders", "iterations": 1, "items_per_second": 24e6, "P50_ns": 35.0, "P99_ns": 65.0},
+            {"name": "BM_MatchingEngine_CrossingLimitOrders", "iterations": 1, "items_per_second": 12e6, "P50_ns": 75.0, "P99_ns": 130.0},
+            {"name": "BM_FastMatchingEngine_RestingLimitOrders", "iterations": 1, "items_per_second": 20e6, "P50_ns": 40.0, "P99_ns": 70.0},
+            {"name": "BM_MatchingEngine_MixedWorkload_10k", "iterations": 1, "items_per_second": 8e6, "P50_ns": 110.0, "P99_ns": 190.0},
+            {"name": "BM_FlatOrderBook_AddAndCancel", "iterations": 1, "items_per_second": 80e6, "P50_ns": 25.0, "P99_ns": 40.0},
+        ]
+    }
+    (tmp_path / "benchmarks.json").write_text(json.dumps(shuffled_benchmarks), encoding="utf-8")
+
+    p = MartingaleDataPipeline(data_dir=tmp_path)
+    bench_df = p.load_benchmarks()
+
+    app_fig = build_benchmarks_figure(bench_df)
+    app_traces = {t.name: t for t in app_fig.data}
+    assert "STL P99 (ns)" in app_traces
+    assert list(app_traces["FlatOrderBook P50 (ns)"].x) == [
+        "AddAndCancel",
+        "RestingLimitOrders",
+        "CrossingLimitOrders",
+        "MixedWorkload_10k",
+    ]
+    assert list(app_traces["FlatOrderBook P50 (ns)"].y) == [25.0, 40.0, 35.0, 70.0]
+    assert list(app_traces["STL P99 (ns)"].y) == [90.0, 140.0, 130.0, 190.0]
+
+    dash_fig = create_dashboard_figure(p)
+    dash_traces = {t.name: t for t in dash_fig.data}
+    assert "STL P99 (ns)" in dash_traces
+    assert list(dash_traces["FlatOrderBook P50 (ns)"].y) == [25.0, 40.0, 35.0, 70.0]

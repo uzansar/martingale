@@ -436,11 +436,39 @@ def build_sweeps_figures(sweeps_df: pl.DataFrame) -> tuple[go.Figure, go.Figure,
     return fig_inst, fig_spread, fig_mom
 
 
+_BENCHMARK_WORKLOAD_ORDER = [
+    "AddAndCancel",
+    "RestingLimitOrders",
+    "CrossingLimitOrders",
+    "MixedWorkload_10k",
+]
+
+
 def build_benchmarks_figure(bench_df: pl.DataFrame) -> go.Figure:
     """Builds STL Baseline vs. FlatOrderBook + ObjectPool throughput and tail latency figure."""
-    stl = bench_df.filter(pl.col("variant") == "STL Baseline")
-    fast = bench_df.filter(pl.col("variant") == "FlatOrderBook + ObjectPool")
-    workloads = stl["workload"].to_list()
+    stl_raw = bench_df.filter(pl.col("variant") == "STL Baseline").select(
+        pl.col("workload"),
+        pl.col("throughput_mops").alias("stl_mops"),
+        pl.col("P50_ns").alias("stl_p50"),
+        pl.col("P99_ns").alias("stl_p99"),
+    )
+    fast_raw = bench_df.filter(pl.col("variant") == "FlatOrderBook + ObjectPool").select(
+        pl.col("workload"),
+        pl.col("throughput_mops").alias("fast_mops"),
+        pl.col("P50_ns").alias("fast_p50"),
+        pl.col("P99_ns").alias("fast_p99"),
+        pl.col("speedup"),
+    )
+    order_map = {w: idx for idx, w in enumerate(_BENCHMARK_WORKLOAD_ORDER)}
+    aligned = (
+        stl_raw.join(fast_raw, on="workload", how="inner")
+        .with_columns(
+            pl.col("workload").replace_strict(order_map, default=999).alias("_order")
+        )
+        .sort("_order", "workload")
+        .drop("_order")
+    )
+    workloads = aligned["workload"].to_list()
 
     fig = make_subplots(
         rows=1,
@@ -454,7 +482,7 @@ def build_benchmarks_figure(bench_df: pl.DataFrame) -> go.Figure:
     fig.add_trace(
         go.Bar(
             x=workloads,
-            y=stl["throughput_mops"].to_list(),
+            y=aligned["stl_mops"].to_list(),
             name="STL Throughput (M/s)",
             marker_color="#64748b",
         ),
@@ -465,7 +493,7 @@ def build_benchmarks_figure(bench_df: pl.DataFrame) -> go.Figure:
     fig.add_trace(
         go.Bar(
             x=workloads,
-            y=fast["throughput_mops"].to_list(),
+            y=aligned["fast_mops"].to_list(),
             name="FlatOrderBook Throughput (M/s)",
             marker_color="#22d3ee",
         ),
@@ -476,10 +504,10 @@ def build_benchmarks_figure(bench_df: pl.DataFrame) -> go.Figure:
     fig.add_trace(
         go.Scatter(
             x=workloads,
-            y=fast["speedup"].to_list(),
+            y=aligned["speedup"].to_list(),
             name="Speedup (x)",
             mode="lines+markers+text",
-            text=[f"{val:.2f}x" for val in fast["speedup"].to_list()],
+            text=[f"{val:.2f}x" for val in aligned["speedup"].to_list()],
             textposition="top center",
             line=dict(color="#facc15", width=2.5),
         ),
@@ -489,14 +517,25 @@ def build_benchmarks_figure(bench_df: pl.DataFrame) -> go.Figure:
     )
 
     fig.add_trace(
-        go.Bar(x=workloads, y=stl["P50_ns"].to_list(), name="STL P50 (ns)", marker_color="#94a3b8"),
+        go.Bar(x=workloads, y=aligned["stl_p50"].to_list(), name="STL P50 (ns)", marker_color="#94a3b8"),
         row=1,
         col=2,
     )
     fig.add_trace(
         go.Bar(
             x=workloads,
-            y=fast["P50_ns"].to_list(),
+            y=aligned["stl_p99"].to_list(),
+            name="STL P99 (ns)",
+            marker_color="#64748b",
+            opacity=0.8,
+        ),
+        row=1,
+        col=2,
+    )
+    fig.add_trace(
+        go.Bar(
+            x=workloads,
+            y=aligned["fast_p50"].to_list(),
             name="FlatOrderBook P50 (ns)",
             marker_color="#10b981",
         ),
@@ -506,7 +545,7 @@ def build_benchmarks_figure(bench_df: pl.DataFrame) -> go.Figure:
     fig.add_trace(
         go.Bar(
             x=workloads,
-            y=fast["P99_ns"].to_list(),
+            y=aligned["fast_p99"].to_list(),
             name="FlatOrderBook P99 (ns)",
             marker_color="#fb923c",
         ),
