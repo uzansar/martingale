@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import html
 import os
 import shutil
 import subprocess
@@ -90,6 +91,30 @@ _TERMINAL_CSS = """
     font-size: 0.78rem;
     color: #94a3b8;
 }
+.mtgl-kpi-card {
+    background: #111827;
+    border: 1px solid #1f2937;
+    border-radius: 8px;
+    padding: 12px 14px;
+}
+.mtgl-kpi-label {
+    font-size: 0.8rem;
+    color: #94a3b8;
+    margin-bottom: 0.25rem;
+}
+.mtgl-kpi-value {
+    font-variant-numeric: tabular-nums;
+    font-size: 1.45rem;
+    font-weight: 600;
+    color: #f8fafc;
+    line-height: 1.25;
+}
+.mtgl-kpi-sub {
+    font-variant-numeric: tabular-nums;
+    font-size: 0.78rem;
+    color: #94a3b8;
+    margin-top: 0.25rem;
+}
 </style>
 """
 
@@ -103,28 +128,49 @@ def _apply_terminal_layout(
     """Applies unified dark trading-terminal styling to any Plotly figure."""
     layout_kwargs: dict[str, Any] = {
         "template": "plotly_dark",
-        "title": dict(text=title, font=dict(size=15, color="#f8fafc"), x=0.0, xanchor="left"),
+        "title": dict(
+            text=title,
+            font=dict(size=15, color="#f8fafc"),
+            x=0.0,
+            xanchor="left",
+            y=0.96,
+            yanchor="top",
+        ),
         "paper_bgcolor": "rgba(0,0,0,0)",
         "plot_bgcolor": "rgba(17,24,39,0.55)",
         "font": dict(color="#e2e8f0", size=12),
         "hovermode": "x unified",
         "height": height,
-        "margin": dict(l=52, r=36, t=64, b=46),
+        "margin": dict(l=52, r=36, t=72, b=76),
         "legend": dict(
             orientation="h",
-            yanchor="bottom",
-            y=1.02,
-            xanchor="right",
-            x=1.0,
+            yanchor="top",
+            y=-0.22,
+            xanchor="left",
+            x=0.0,
             bgcolor="rgba(0,0,0,0)",
         ),
     }
     if barmode is not None:
         layout_kwargs["barmode"] = barmode
     fig.update_layout(**layout_kwargs)
-    fig.update_xaxes(gridcolor="#1f2937", zerolinecolor="#374151")
-    fig.update_yaxes(gridcolor="#1f2937", zerolinecolor="#374151")
+    fig.update_xaxes(gridcolor="#1f2937", zerolinecolor="#374151", automargin=True)
+    fig.update_yaxes(gridcolor="#1f2937", zerolinecolor="#374151", automargin=True)
     return fig
+
+
+def _render_kpi_card(container: Any, label: str, value: str, subtext: str) -> None:
+    """Renders a dark terminal KPI card without misleading directional arrows."""
+    container.markdown(
+        f"""
+        <div class="mtgl-kpi-card">
+            <div class="mtgl-kpi-label">{html.escape(label)}</div>
+            <div class="mtgl-kpi-value">{html.escape(value)}</div>
+            <div class="mtgl-kpi-sub">{html.escape(subtext)}</div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
 
 
 def _windows_to_wsl_path(path: Path) -> str:
@@ -707,40 +753,40 @@ def render_app() -> None:
         else:
             row = summary_df.row(0, named=True)
             k1, k2, k3, k4 = st.columns(4)
-            k1.metric(
+            _render_kpi_card(
+                k1,
                 "Mean Spread",
                 f"{row['mean_spread_bps']:.2f} bps",
-                delta=f"RVol {row['realized_volatility_bps']:.2f} bps",
-                delta_color="off",
+                f"RVol {row['realized_volatility_bps']:.2f} bps",
             )
-            k2.metric(
+            _render_kpi_card(
+                k2,
                 "Session VWAP",
                 f"{row['vwap']:,.2f}",
-                delta="Trade-weighted mid",
-                delta_color="off",
+                "Trade-weighted mid",
             )
-            k3.metric(
+            _render_kpi_card(
+                k3,
                 "Order Flow",
                 f"{int(row['trade_count']):,} trades",
-                delta=f"{int(row['total_volume']):,} vol",
-                delta_color="off",
+                f"{int(row['total_volume']):,} vol",
             )
             if int(row["inst_executed_qty"]) > 0:
-                k4.metric(
+                _render_kpi_card(
+                    k4,
                     "Inst. Slippage",
                     f"{row['inst_slippage_bps']:.2f} bps",
-                    delta=(
+                    (
                         f"Perm {row['inst_permanent_impact_bps']:.1f} · "
                         f"Temp {row['inst_temporary_impact_bps']:.1f} bps"
                     ),
-                    delta_color="off",
                 )
             else:
-                k4.metric(
+                _render_kpi_card(
+                    k4,
                     "Inst. Slippage",
                     "Disabled" if int(inst_qty) == 0 else "0 fills",
-                    delta="Institutional order",
-                    delta_color="off",
+                    "Institutional order",
                 )
 
             st.plotly_chart(
