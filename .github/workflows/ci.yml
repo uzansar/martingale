@@ -81,10 +81,13 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install Ninja build system
+      - name: Install Ninja and Doxygen
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq ninja-build
+          sudo apt-get install -y -qq ninja-build doxygen
+
+      - name: Verify Doxygen Documentation (Zero Warnings)
+        run: doxygen Doxyfile
 
       - name: Build C++20 Binaries & Export Datasets
         run: |
@@ -114,3 +117,29 @@ jobs:
 
       - name: Build Docker Image
         run: docker build -t martingale-exchange:ci .
+
+      - name: Smoke Test Docker Container
+        run: |
+          docker rm -f martingale-smoke >/dev/null 2>&1 || true
+          docker run -d --name martingale-smoke -p 18501:8501 martingale-exchange:ci
+          cleanup() {
+            docker rm -f martingale-smoke >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+
+          ready=0
+          for _ in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:18501/api/health > /tmp/health.json 2>/dev/null; then
+              ready=1
+              break
+            fi
+            sleep 1
+          done
+          if [ "$ready" -ne 1 ]; then
+            echo "Container failed /api/health check:"
+            docker logs martingale-smoke
+            exit 1
+          fi
+          cat /tmp/health.json
+          python -c 'import json; d = json.load(open("/tmp/health.json")); assert d["status"] == "ok" and d["engine_running"] is True, d'
+          curl -fsS http://127.0.0.1:18501/ | grep -qi "Martingale"
