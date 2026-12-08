@@ -42,27 +42,29 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     if(MARTINGALE_WARNINGS_AS_ERRORS)
         target_compile_options(martingale_options INTERFACE -Werror)
     endif()
-endif()
 
-if(MARTINGALE_ENABLE_ASAN)
-    target_compile_options(martingale_options INTERFACE
-        -fsanitize=address
-        -fno-omit-frame-pointer
-    )
-    target_link_options(martingale_options INTERFACE
-        -fsanitize=address
-    )
-endif()
+    if(MARTINGALE_ENABLE_ASAN)
+        target_compile_options(martingale_options INTERFACE
+            -fsanitize=address
+            -fno-omit-frame-pointer
+        )
+        target_link_options(martingale_options INTERFACE
+            -fsanitize=address
+        )
+    endif()
 
-if(MARTINGALE_ENABLE_UBSAN)
-    target_compile_options(martingale_options INTERFACE
-        -fsanitize=undefined
-        -fno-sanitize-recover=all
-        -fno-omit-frame-pointer
-    )
-    target_link_options(martingale_options INTERFACE
-        -fsanitize=undefined
-    )
+    if(MARTINGALE_ENABLE_UBSAN)
+        target_compile_options(martingale_options INTERFACE
+            -fsanitize=undefined
+            -fno-sanitize-recover=all
+            -fno-omit-frame-pointer
+        )
+        target_link_options(martingale_options INTERFACE
+            -fsanitize=undefined
+        )
+    endif()
+elseif(MARTINGALE_ENABLE_ASAN OR MARTINGALE_ENABLE_UBSAN)
+    message(FATAL_ERROR "MARTINGALE_ENABLE_ASAN/UBSAN are currently supported only on GCC and Clang")
 endif()
 
 # Core exchange library (header-only INTERFACE target during foundation phase)
@@ -77,8 +79,10 @@ target_link_libraries(martingale_core INTERFACE martingale_options)
 add_executable(martingale_experiments src/run_experiments.cpp)
 target_link_libraries(martingale_experiments PRIVATE martingale_core)
 
-add_executable(martingale_server src/exchange_server.cpp)
-target_link_libraries(martingale_server PRIVATE martingale_core)
+if(UNIX)
+    add_executable(martingale_server src/exchange_server.cpp)
+    target_link_libraries(martingale_server PRIVATE martingale_core)
+endif()
 
 if(MARTINGALE_BUILD_TESTS)
     enable_testing()
