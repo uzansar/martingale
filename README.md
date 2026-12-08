@@ -7,7 +7,7 @@
 [![Platform: Linux](https://img.shields.io/badge/Platform-Linux-orange.svg)](https://www.kernel.org/)
 [![Live Demo](https://img.shields.io/badge/Live%20Demo-Render-46E3B7.svg)](https://martingale-exchange.onrender.com/)
 
-> **Live App:** **[https://martingale-exchange.onrender.com/](https://martingale-exchange.onrender.com/)** · **6 / 6 Milestones Completed** (`#1`–`#24` closed) · **`71 / 71` GoogleTest suites** passing under GCC 15 (`-O3`) and Clang 21 (`Debug + ASan/UBSan`) · **`10 / 10` `pytest` checks** passing · Zero-warning **Doxygen 1.15** docs · Explore the **[Project Wiki](https://github.com/uzansar/martingale/wiki)**.
+> **Live App:** **[https://martingale-exchange.onrender.com/](https://martingale-exchange.onrender.com/)** · **6 / 6 Milestones Completed** (`#1`–`#24` closed) · **`89 / 89` GoogleTest cases** passing under GCC 15 (`-O3`) and Clang 21 (`Debug + ASan/UBSan`) · **`23 / 23` `pytest` checks** passing · Zero-warning **Doxygen 1.15** docs · Explore the **[Project Wiki](https://github.com/uzansar/martingale/wiki)**.
 
 ---
 
@@ -27,14 +27,18 @@ This project is engineered around real-world quantitative trading infrastructure
 
 ```mermaid
 flowchart LR
+    UI["Web Trading Terminal\n(Dark L2 Ladder, Order Ticket, Chart)"] <-- "WebSockets (/ws/market)\n& REST (/api/*)" --> API["FastAPI WebSocket Bridge\n(server/main.py)"]
+    API <-- "NDJSON stdio" --> DAEMON["C++20 Exchange Daemon\n(martingale_server)"]
     Sim["Market Simulator\n(Synthetic Agents)"] --> GW["Order Gateway\n(Validation & Routing)"]
-    GW --> EJ["Event Journal\n(MTGLJRN1 Log & Replay)"]
+    DAEMON --> GW
+    GW --> EJ["Event Journal\n(MTGLJRN1 WAL & Replay)"]
     GW --> ME["Matching Engine\n(Price-Time Priority)"]
     ME <--> OB["Order Book\n(STL Baseline / FlatOrderBook + ObjectPool)"]
     ME --> TM["Trade Management\n(64B Cache-Line Trade Records)"]
     ME --> MDP["Market Data Publisher\n(BBO, Trades, L2 Snapshots)"]
+    MDP --> DAEMON
     MDP --> QR["MicrostructureAnalyzer & Experiments\n(CSV Exports)"]
-    QR --> PY["Python Research Dashboard\n(Polars + Plotly Analytics)"]
+    QR --> PY["Python Research Dashboard\n(Polars + Plotly + Streamlit)"]
 ```
 
 ### Core Components
@@ -43,7 +47,7 @@ flowchart LR
 | :--- | :--- |
 | **Order Gateway** | Validates incoming order fields, instrument IDs, and order IDs before dispatching commands to the matching engine. |
 | **Matching Engine** | Executes Limit, Market, and Cancel commands under strict price-time (FIFO) priority across single and multiple instruments (`MatchingEngine` / `FastMatchingEngine`). |
-| **Order Book** | Maintains descending Bid and ascending Ask price levels, FIFO queues, aggregate level quantities, and $O(1)$ order lookup registries (`OrderBook` STL baseline and pooled `FlatOrderBook`). |
+| **Order Book** | Maintains descending Bid and ascending Ask price levels, FIFO queues, aggregate level quantities, and `O(1)` order lookup registries (`OrderBook` STL baseline and pooled `FlatOrderBook`). |
 | **Trade Management** | Emits cache-line-aligned (`64 B`) sequenced execution records (`TradeId`, `InstrumentId`, execution price/qty, buyer & seller `OrderId`s). |
 | **Event Journal & Replay** | Sequentially records accepted commands and exchange events in binary `MTGLJRN1` format for deterministic `ReplayEngine` state reconstruction. |
 | **Market Data Publisher** | Publishes order lifecycle events, trade prints, L1 BBO updates (`BboQuote`), and configurable-depth L2 snapshots off the critical path. |
@@ -106,15 +110,19 @@ martingale-exchange/
 │       ├── market_data/  # MarketDataPublisher (BBO deltas & L2 snapshots)
 │       ├── performance/  # ObjectPool slab allocator & LatencyRecorder percentiles
 │       ├── research/     # MicrostructureAnalyzer metrics & CSV exporters
+│       ├── server/       # Persistent NDJSON ExchangeDaemon, regimes & WAL recovery
 │       └── simulator/    # Seeded MarketSimulator & synthetic trading agents
 ├── src/
+│   ├── exchange_server.cpp # Persistent NDJSON daemon (martingale_server)
 │   └── run_experiments.cpp # CLI running parameter sweeps & parameterized --single-run simulations
-├── tests/                # GoogleTest suite (64 tests across unit, replay, sim & stress)
+├── server/               # FastAPI WebSocket bridge (main.py, engine_bridge.py, portfolio.py, requirements.txt, pytest)
+├── web/                  # Dark paper-trading terminal (index.html, styles.css, app.js, vendored lightweight-charts)
+├── tests/                # GoogleTest suite (89 cases across 14 unit, replay, daemon, sim & stress files)
 ├── benchmarks/           # Google Benchmark suites (STL baseline vs. FastMatchingEngine)
 ├── python/               # Polars pipeline (data_pipeline.py), Plotly dashboard, Streamlit app (app.py) & pytest
 ├── .streamlit/           # Streamlit dark terminal theme config (config.toml)
 ├── docs/                 # ADR-001..006, benchmark reports & microstructure findings
-├── Dockerfile            # Multi-stage C++20 builder + Python 3.12 Streamlit runtime container
+├── Dockerfile            # Slim multi-stage C++20 martingale_server + Python 3.12 FastAPI runtime container
 ├── render.yaml           # Render cloud blueprint for one-click Docker web deployment
 ├── Doxyfile              # Zero-warning Doxygen HTML documentation configuration
 └── CMakeLists.txt        # Root CMake configuration (C++20, GCC/Clang, ASan/UBSan)
@@ -125,7 +133,7 @@ martingale-exchange/
 ## Quick Start (Build, Test, Benchmarks, Dashboard & Doxygen)
 
 ```bash
-# 1. Configure & build Release (Tests, Benchmarks, Experiments CLI)
+# 1. Configure & build Release (Tests, Benchmarks, Experiments & Daemon CLIs)
 cmake -B build/gcc-release -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
   -DMARTINGALE_BUILD_TESTS=ON \
@@ -149,10 +157,11 @@ ctest --test-dir build/clang-san --output-on-failure
   --benchmark_out_format=json
 ./build/gcc-release/martingale_experiments --export-dir data/processed
 
-# 4. Run Python Polars/Plotly Verification Suite & Build Interactive HTML Dashboard
+# 4. Run Python Verification Suites, Live Terminal Server & Interactive HTML Dashboard
 python -m venv .venv
 .venv/bin/python -m pip install -r python/requirements.txt   # On Windows: .venv\Scripts\python
-.venv/bin/python -m pytest python/test_dashboard.py -v
+.venv/bin/python -m pytest server/test_server.py python/test_dashboard.py -v
+.venv/bin/python -m uvicorn server.main:app --host 127.0.0.1 --port 8501
 .venv/bin/python python/dashboard.py --data-dir data/processed --output data/processed/martingale_dashboard.html
 
 # 5. Build Zero-Warning Doxygen API Reference (outputs to docs/html/index.html)
@@ -165,18 +174,21 @@ doxygen Doxyfile
 
 **Live Deployment:** **[https://martingale-exchange.onrender.com/](https://martingale-exchange.onrender.com/)**
 
-Launch the interactive web simulator (`python/app.py`) powered live by the compiled C++20 matching engine (`martingale_experiments --single-run`), `Polars`, and `Plotly`:
+Run the **Live Paper-Trading Terminal** (`server/main.py` + `web/index.html`) backed by the persistent C++20 `martingale_server` daemon, or launch the local **Streamlit Quantitative Research App** (`python/app.py`):
 
 ```bash
-# Run locally with Streamlit (invokes native C++ binary, or WSL2 automatically on Windows)
+# Run the live paper-trading terminal locally (invokes native C++ binary, or WSL2 automatically on Windows)
+.venv/bin/python -m uvicorn server.main:app --host 127.0.0.1 --port 8501
+
+# Or run the local Streamlit quantitative research dashboard
 .venv/bin/python -m streamlit run python/app.py
 
-# Or build and run the standalone multi-stage Docker container
+# Or build and run the standalone slim multi-stage Docker container
 docker build -t martingale-exchange .
 docker run -p 8501:8501 martingale-exchange
 ```
 
-- **One-Click Cloud Deploy (Render):** Connect the repository to **Render** as a Blueprint using `render.yaml` (`runtime: docker`, `plan: free`, `healthCheckPath: /_stcore/health`, `autoDeploy: true`).
+- **One-Click Cloud Deploy (Render):** Connect the repository to **Render** as a Blueprint using `render.yaml` (`runtime: docker`, `plan: free`, `healthCheckPath: /api/health`, `autoDeploy: true`). The slim `Dockerfile` installs only `server/requirements.txt` (`FastAPI`, `Uvicorn`, `opentelemetry-api`) and compiles `martingale_server`.
 - **Portable Container:** Because the `Dockerfile` binds `0.0.0.0:${PORT:-8501}`, the same image deploys directly to **Fly.io**, **Railway**, or **Google Cloud Run** with zero code changes.
 
 ---
@@ -184,9 +196,9 @@ docker run -p 8501:8501 martingale-exchange
 ## Technology Stack
 
 - **Core Systems:** C++20, CMake, Ninja, GCC 15 / Clang 21 (Linux)
-- **Testing & Verification:** GoogleTest (`64/64` tests), CTest, AddressSanitizer (ASan), UndefinedBehaviorSanitizer (UBSan), `pytest` (`5/5` tests), GitHub Actions CI
+- **Testing & Verification:** GoogleTest (`89/89` tests), CTest, AddressSanitizer (ASan), UndefinedBehaviorSanitizer (UBSan), `pytest` (`23/23` tests), GitHub Actions CI
 - **Performance & Profiling:** Google Benchmark, Valgrind (`callgrind`), Heaptrack, `perf stat`
-- **Quantitative Analytics, Web & Docs:** `MicrostructureAnalyzer` (C++20 CSV exports), Python 3 (`Polars`, `NumPy`, `Plotly`, `Streamlit`), Docker, Render (`render.yaml`), Doxygen `1.15`
+- **Live Terminal, Analytics & Docs:** `FastAPI`, `Uvicorn`, `WebSockets`, TradingView `lightweight-charts`, `MicrostructureAnalyzer` (C++20 CSV exports), Python 3.12 (`Polars`, `Plotly`, `Streamlit`), Docker, Render (`render.yaml`), Doxygen `1.15`
 
 ---
 

@@ -26,8 +26,8 @@ All engine components live in `namespace martingale`:
 | `include/martingale/core/trade.hpp` | `Trade` (`alignas(64)`, `sizeof == 64 B`, trivially copyable execution record with `aggressor_side`, `sequence_number`, `buyer_order_id`, `seller_order_id`). |
 | `include/martingale/book/price_level.hpp` | STL baseline `PriceLevel` wrapping `std::list<Order>` with `O(1)` aggregate `total_quantity_` tracking. |
 | `include/martingale/book/order_book.hpp` | STL baseline `OrderBook` (`std::map` bids descending / asks ascending + `std::unordered_map` `O(1)` cancel lookup) and `DepthLevel`. |
-| `include/martingale/book/flat_order_book.hpp` | Optimized `FlatOrderBook` (`kDefaultPoolCapacity = 16384`), `IntrusiveOrderNode` (`64 B` aligned), `IntrusivePriceLevel`, sorted contiguous price vectors + `direct_lookup_` index table. |
-| `include/martingale/performance/object_pool.hpp` | Pre-allocated fixed-capacity `ObjectPool<T>` with `O(1)` LIFO free-list reuse (`acquire()`, `release()`). |
+| `include/martingale/book/flat_order_book.hpp` | Optimized `FlatOrderBook` (`kDefaultPoolCapacity = 16384`), `IntrusiveOrderNode` (`64 B` aligned), `IntrusivePriceLevel`, sorted contiguous price vectors + power-of-two open-addressed `lookup_table_`. |
+| `include/martingale/performance/object_pool.hpp` | Pre-allocated slab-growing `ObjectPool<T>` with `O(1)` LIFO free-list reuse (`acquire()`, `release()`). |
 | `include/martingale/performance/latency_recorder.hpp` | `LatencyRecorder` and `LatencyStats` computing exact nearest-rank percentiles (`Min`, `Mean`, `P50`, `P90`, `P95`, `P99`, `P99.9`, `Max`) and `throughput_ops_per_sec`. |
 | `include/martingale/engine/matching_engine.hpp` | Templated `BasicMatchingEngine<BookType>` (`MatchingEngine` = STL `OrderBook`, `FastMatchingEngine` = `FlatOrderBook`); multi-instrument routing (`register_instrument`, `book`, `submit_order`, `cancel_order`, `reserve_trades`, `OrderResult`, trivially copyable `OrderExecutionResult`, and buffer-reusing `submit_order(Order, std::vector<Trade>&)`). |
 | `include/martingale/gateway/order_gateway.hpp` | Templatized `OrderGateway<BookType = OrderBook>` (with CTAD deduction guide and `FastOrderGateway = OrderGateway<FlatOrderBook>`), `validate_and_submit()` (allocating & buffer-reusing `GatewayExecutionResult` overloads), `validate_and_cancel`, `RejectReason` enum, `GatewayOrderResult`, `GatewayCancelResult`. |
@@ -46,28 +46,29 @@ All engine components live in `namespace martingale`:
     - `--single-run` mode: runs one custom simulation (`--seed`, `--steps`, `--mm-half-spread`, `--mm-skew-divisor`, `--random-traders`, `--momentum-traders`, `--inst-side`, `--inst-qty`, `--inst-slice`, `--export-dir`), writing `sim_steps.csv`, `sim_trades.csv`, `sim_l2_depth.csv`, and `sim_summary.csv`.
   - [`src/exchange_server.cpp`](src/exchange_server.cpp) → target `martingale_server`:
     - Persistent NDJSON daemon (`--tick-ms`, `--wal-path`, `--seed`, `--depth`) running `ExchangeDaemon` with a POSIX `poll()` loop on `stdin`/`stdout` and clean `SIGINT`/`SIGTERM`/EOF shutdown.
-- **GoogleTest Suite (`tests/CMakeLists.txt` → `71` discovered CTest cases across 14 files):**
+- **GoogleTest Suite (`tests/CMakeLists.txt` → `89` discovered CTest cases across 14 files):**
   - `test_smoke.cpp`, `test_types.cpp`, `test_order_trade.cpp`, `test_price_level.cpp`, `test_order_book.cpp`, `test_matching_engine.cpp`, `test_gateway_multi_instrument.cpp`, `test_journal_and_market_data.cpp`, `test_latency_recorder.cpp`, `test_object_pool_and_flat_book.cpp`, `test_market_simulator.cpp`, `test_microstructure_metrics.cpp`, `test_end_to_end_stress.cpp`, `test_exchange_daemon.cpp`.
 - **Benchmarks (`benchmarks/`):** `benchmarks/CMakeLists.txt`, `benchmarks/bench_matching_engine.cpp` → target `martingale_benchmarks` (Google Benchmark `v1.9.1`).
 - **FastAPI WebSocket Gateway & Live Trading UI (`server/`, `web/`):**
+  - `server/requirements.txt` (`fastapi`, `opentelemetry-api`, `uvicorn[standard]`)
   - `server/portfolio.py` (`PaperAccount`, `PortfolioManager` — `$100,000.00` initial paper cash, position/avg entry cost, realized & unrealized PnL, open orders, race-free `register_pending_order()` / `on_order_ack()`)
   - `server/engine_bridge.py` (`ExchangeBridge` managing `martingale_server` across Linux/Docker, `MARTINGALE_SERVER_BIN`, and Windows→WSL2; WebSocket fan-out; `crash_and_replay()` `SIGKILL` WAL parity check)
   - `server/main.py` (`create_app()`, `GET /api/health`, `GET /api/state`, `POST /api/order`, `POST /api/cancel`, `POST /api/regime`, `POST /api/crash-replay`, `POST /api/reset`, `WS /ws/market`, static mount for `web/`)
-  - `server/test_server.py` (`5 / 5` `pytest` integration checks covering REST validation, order/fill/cancel lifecycle, regime switching, WebSocket stream, and crash-replay parity)
-  - `web/index.html`, `web/styles.css`, `web/app.js` (single-page dark trading terminal: L2 depth ladder with `YOU` markers, TradingView `lightweight-charts` mid-price stream with `<canvas>` fallback, `BUY`/`SELL` + `LIMIT`/`MARKET` order ticket, Open Orders with 1-click Cancel, 1-click regimes, `Simulate Crash & Replay`, and Trade Tape)
+  - `server/test_server.py` (`15 / 15` `pytest` integration checks covering REST validation, order/fill/cancel lifecycle, regime switching, WebSocket stream, multi-session isolation, buying-power checks, and crash-replay parity)
+  - `web/index.html`, `web/styles.css`, `web/app.js` (single-page dark trading terminal: L2 depth ladder with `YOU` markers, vendored TradingView `lightweight-charts` mid-price stream with `<canvas>` fallback, `BUY`/`SELL` + `LIMIT`/`MARKET` order ticket, Open Orders with 1-click Cancel, 1-click regimes, `Simulate Crash & Replay`, and Trade Tape)
 - **Python Quantitative & Streamlit Layer (`python/`, `.streamlit/`):**
-  - `python/requirements.txt` (`polars`, `numpy`, `plotly`, `pytest`, `streamlit`, `fastapi`, `uvicorn[standard]`, `httpx`)
+  - `python/requirements.txt` (`-r ../server/requirements.txt`, `polars`, `plotly`, `pytest`, `streamlit`, `httpx`)
   - `python/data_pipeline.py` (`MartingaleDataPipeline` loading simulation CSVs + `benchmarks.json`)
   - `python/dashboard.py` (`create_dashboard_figure`, `export_dashboard_html` generating `data/processed/martingale_dashboard.html`)
   - `python/app.py` (dark terminal Streamlit UI invoking compiled `martingale_experiments --single-run` in isolated temp dirs; handles `MARTINGALE_EXPERIMENTS_BIN`, native Linux binary, or Windows→WSL2 fallback automatically)
-  - `python/test_dashboard.py` (`5 / 5` `pytest` checks covering Polars invariants, Plotly exports, figure builders, and `--single-run` subprocess execution)
+  - `python/test_dashboard.py` (`8 / 8` `pytest` checks covering Polars invariants, schema edge cases, Plotly exports, figure builders, and `--single-run` subprocess execution)
   - `.streamlit/config.toml` (dark theme: `#0b0f17` bg, `#111827` surface, `#22d3ee` cyan accent)
 - **Containerization, Docs & CI:**
-  - `Dockerfile` (multi-stage: `ubuntu:24.04` compiles `-O3` `martingale_server`, `martingale_experiments`, `martingale_benchmarks` and pre-bakes baseline CSVs + `benchmarks.json`; `python:3.12-slim` runs `uvicorn server.main:app --host 0.0.0.0 --port ${PORT:-8501}`)
+  - `Dockerfile` (slim multi-stage: `ubuntu:24.04` compiles `-O3` `martingale_server`; `python:3.12-slim` installs `server/requirements.txt` and runs `uvicorn server.main:app --host 0.0.0.0 --port ${PORT:-8501}`)
   - `.dockerignore`, `render.yaml` (`runtime: docker`, `plan: free`, `healthCheckPath: /api/health`, `autoDeploy: true`)
   - `Doxyfile` (`WARN_AS_ERROR = FAIL_ON_WARNINGS`, `HAVE_DOT = NO`, `INPUT = README.md docs include src`)
   - `docs/`: `README.md`, `ADR-001` through `ADR-006`, `benchmark_baseline.md`, `benchmark_comparison.md`, `microstructure_experiments.md`
-  - `.github/workflows/ci.yml`: 5-job `ubuntu-latest` CI workflow (4 C++20 matrix jobs: `GCC Release`, `GCC Debug + ASan/UBSan`, `Clang Release`, `Clang Debug + ASan/UBSan`; plus `Python Pytest + Docker Build`) on `push`/`pull_request` to `main`.
+  - `.github/workflows/ci.yml`: 5-job `ubuntu-latest` CI workflow (4 C++20 matrix jobs: `GCC Release`, `GCC Debug + ASan/UBSan`, `Clang Release`, `Clang Debug + ASan/UBSan`; plus `Python Pytest + Docker Build` with Doxygen zero-warning gate and Docker runtime smoke test) on `push`/`pull_request` to `main`.
 
 ---
 
@@ -131,8 +132,8 @@ rm -rf docs/html && doxygen Doxyfile
 
 ## 5. Measured Baselines (Do Not Fabricate Unobserved Metrics)
 
-- **C++20 Tests:** `71 / 71` passing under both GCC 15 (`Release`) and Clang 21 (`Debug + ASan/UBSan`).
-- **Python Tests:** `10 / 10` passing (`5 / 5` in `server/test_server.py` and `5 / 5` in `python/test_dashboard.py`; note: `test_polars_verifies_experiment_sweeps_and_benchmark_speedups` asserts `speedup > 1.25` across all 4 workloads to avoid thermal/VM noise).
+- **C++20 Tests:** `89 / 89` passing under both GCC 15 (`Release`) and Clang 21 (`Debug + ASan/UBSan`).
+- **Python Tests:** `23 / 23` passing (`15 / 15` in `server/test_server.py` and `8 / 8` in `python/test_dashboard.py`; note: `test_polars_verifies_experiment_sweeps_and_benchmark_speedups` gates strict `speedup > 1.25` assertions behind `MARTINGALE_ASSERT_PERF=1` to avoid shared-runner VM noise).
 - **Doxygen:** `0` warnings with `WARN_AS_ERROR = FAIL_ON_WARNINGS` (`Doxygen 1.15.0`).
 - **Benchmark Head-to-Head (`GCC 15.2.0 -O3`, `docs/benchmark_comparison.md`):**
   - `AddAndCancel`: STL `21.17 M/s` → `FlatOrderBook + ObjectPool` **`86.71 M/s`** (**`4.10x`**, P50 `57 ns → 29 ns`, P99 `81 ns → 40 ns`)

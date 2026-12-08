@@ -15,7 +15,7 @@ Evaluating market quality, spread formation, endogenous volatility clustering, a
 ## Decision
 
 1. **Seeded Multi-Agent Simulation Harness (`MarketSimulator`):**
-   - Orchestrate `MarketMakerAgent`, `RandomTraderAgent`, `MomentumTraderAgent`, and `InstitutionalTraderAgent` using an explicit `std::mt19937_64` PRNG seed through the real `OrderGateway` and `MatchingEngine`.
+   - Orchestrate `MarketMakerAgent`, `RandomTraderAgent`, `MomentumTraderAgent`, and `InstitutionalTraderAgent` using an explicit `std::mt19937_64` PRNG seed directly over `FastMatchingEngine` (`FlatOrderBook` + `ObjectPool`) and `MarketDataPublisher`.
    - Enforce exact zero-sum inventory (`sum == 0`) and cash-flow (`sum == 0`) accounting invariants across all exchange participants on every simulation run.
 2. **Offline Microstructure Engine & CSV Telemetry (`MicrostructureAnalyzer`):**
    - Compute spreads, microprice, L1/multi-level OBI, VWAP, realized volatility (bps), trade intensity, liquidity depth distributions, and permanent/temporary impact offline from immutable `SimulationResult` records, exporting normalized CSV tables (`sim_steps.csv`, `sim_trades.csv`, `sim_l2_depth.csv`, `experiment_sweeps.csv`) via `martingale_experiments`.
