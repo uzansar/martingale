@@ -10,9 +10,5 @@ services:
     envVars:
       - key: MARTINGALE_SERVER_BIN
         value: /app/bin/martingale_server
-      - key: MARTINGALE_EXPERIMENTS_BIN
-        value: /app/bin/martingale_experiments
-      - key: MARTINGALE_DATA_DIR
-        value: /app/data/processed
       - key: MARTINGALE_WAL_PATH
         value: /tmp/martingale_wal.jrn
