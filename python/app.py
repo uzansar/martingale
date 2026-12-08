@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import html
 import os
 import shutil
 import subprocess
@@ -14,7 +15,10 @@ from plotly.subplots import make_subplots
 import polars as pl
 import streamlit as st
 
-from data_pipeline import MartingaleDataPipeline
+try:
+    from python.data_pipeline import MartingaleDataPipeline
+except ModuleNotFoundError:
+    from data_pipeline import MartingaleDataPipeline
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -87,6 +91,30 @@ _TERMINAL_CSS = """
     font-size: 0.78rem;
     color: #94a3b8;
 }
+.mtgl-kpi-card {
+    background: #111827;
+    border: 1px solid #1f2937;
+    border-radius: 8px;
+    padding: 12px 14px;
+}
+.mtgl-kpi-label {
+    font-size: 0.8rem;
+    color: #94a3b8;
+    margin-bottom: 0.25rem;
+}
+.mtgl-kpi-value {
+    font-variant-numeric: tabular-nums;
+    font-size: 1.45rem;
+    font-weight: 600;
+    color: #f8fafc;
+    line-height: 1.25;
+}
+.mtgl-kpi-sub {
+    font-variant-numeric: tabular-nums;
+    font-size: 0.78rem;
+    color: #94a3b8;
+    margin-top: 0.25rem;
+}
 </style>
 """
 
@@ -100,28 +128,49 @@ def _apply_terminal_layout(
     """Applies unified dark trading-terminal styling to any Plotly figure."""
     layout_kwargs: dict[str, Any] = {
         "template": "plotly_dark",
-        "title": dict(text=title, font=dict(size=15, color="#f8fafc"), x=0.0, xanchor="left"),
+        "title": dict(
+            text=title,
+            font=dict(size=15, color="#f8fafc"),
+            x=0.0,
+            xanchor="left",
+            y=0.96,
+            yanchor="top",
+        ),
         "paper_bgcolor": "rgba(0,0,0,0)",
         "plot_bgcolor": "rgba(17,24,39,0.55)",
         "font": dict(color="#e2e8f0", size=12),
         "hovermode": "x unified",
         "height": height,
-        "margin": dict(l=52, r=36, t=64, b=46),
+        "margin": dict(l=52, r=36, t=72, b=76),
         "legend": dict(
             orientation="h",
-            yanchor="bottom",
-            y=1.02,
-            xanchor="right",
-            x=1.0,
+            yanchor="top",
+            y=-0.22,
+            xanchor="left",
+            x=0.0,
             bgcolor="rgba(0,0,0,0)",
         ),
     }
     if barmode is not None:
         layout_kwargs["barmode"] = barmode
     fig.update_layout(**layout_kwargs)
-    fig.update_xaxes(gridcolor="#1f2937", zerolinecolor="#374151")
-    fig.update_yaxes(gridcolor="#1f2937", zerolinecolor="#374151")
+    fig.update_xaxes(gridcolor="#1f2937", zerolinecolor="#374151", automargin=True)
+    fig.update_yaxes(gridcolor="#1f2937", zerolinecolor="#374151", automargin=True)
     return fig
+
+
+def _render_kpi_card(container: Any, label: str, value: str, subtext: str) -> None:
+    """Renders a dark terminal KPI card without misleading directional arrows."""
+    container.markdown(
+        f"""
+        <div class="mtgl-kpi-card">
+            <div class="mtgl-kpi-label">{html.escape(label)}</div>
+            <div class="mtgl-kpi-value">{html.escape(value)}</div>
+            <div class="mtgl-kpi-sub">{html.escape(subtext)}</div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
 
 
 def _windows_to_wsl_path(path: Path) -> str:
@@ -135,8 +184,19 @@ def _windows_to_wsl_path(path: Path) -> str:
 
 def resolve_engine_command() -> tuple[list[str], bool]:
     """Resolves the martingale_experiments command prefix and whether WSL translation is needed."""
-    env_bin = os.environ.get("MARTINGALE_EXPERIMENTS_BIN")
+    env_bin = os.environ.get("MARTINGALE_EXPERIMENTS_BIN", "").strip()
     if env_bin:
+        if os.name == "nt":
+            if env_bin.startswith("/mnt/"):
+                return (["wsl", "-e", env_bin], True)
+            bin_path = Path(env_bin)
+            if bin_path.exists():
+                if bin_path.suffix.lower() != ".exe" and shutil.which("wsl"):
+                    return (["wsl", "-e", _windows_to_wsl_path(bin_path)], True)
+                return ([str(bin_path)], False)
+            raise FileNotFoundError(
+                f"MARTINGALE_EXPERIMENTS_BIN points to missing file: {bin_path}"
+            )
         bin_path = Path(env_bin)
         if not bin_path.exists():
             raise FileNotFoundError(
@@ -163,6 +223,7 @@ def resolve_engine_command() -> tuple[list[str], bool]:
 
 def run_live_simulation(
     params: dict[str, Any],
+    timeout: float = 60.0,
 ) -> tuple[pl.DataFrame, pl.DataFrame, pl.DataFrame, pl.DataFrame]:
     """Executes the C++20 matching engine in an isolated directory and returns Polars frames."""
     cmd_prefix, use_wsl = resolve_engine_command()
@@ -195,7 +256,14 @@ def run_live_simulation(
             "--export-dir",
             export_arg,
         ]
-        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        try:
+            proc = subprocess.run(
+                cmd, capture_output=True, text=True, check=False, timeout=timeout
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError(
+                f"C++ simulator timed out after {timeout:.0f}s"
+            ) from exc
         if proc.returncode != 0:
             raise RuntimeError(
                 f"C++ simulator failed (exit {proc.returncode}):\n{proc.stderr or proc.stdout}"
@@ -436,11 +504,39 @@ def build_sweeps_figures(sweeps_df: pl.DataFrame) -> tuple[go.Figure, go.Figure,
     return fig_inst, fig_spread, fig_mom
 
 
+_BENCHMARK_WORKLOAD_ORDER = [
+    "AddAndCancel",
+    "RestingLimitOrders",
+    "CrossingLimitOrders",
+    "MixedWorkload_10k",
+]
+
+
 def build_benchmarks_figure(bench_df: pl.DataFrame) -> go.Figure:
     """Builds STL Baseline vs. FlatOrderBook + ObjectPool throughput and tail latency figure."""
-    stl = bench_df.filter(pl.col("variant") == "STL Baseline")
-    fast = bench_df.filter(pl.col("variant") == "FlatOrderBook + ObjectPool")
-    workloads = stl["workload"].to_list()
+    stl_raw = bench_df.filter(pl.col("variant") == "STL Baseline").select(
+        pl.col("workload"),
+        pl.col("throughput_mops").alias("stl_mops"),
+        pl.col("P50_ns").alias("stl_p50"),
+        pl.col("P99_ns").alias("stl_p99"),
+    )
+    fast_raw = bench_df.filter(pl.col("variant") == "FlatOrderBook + ObjectPool").select(
+        pl.col("workload"),
+        pl.col("throughput_mops").alias("fast_mops"),
+        pl.col("P50_ns").alias("fast_p50"),
+        pl.col("P99_ns").alias("fast_p99"),
+        pl.col("speedup"),
+    )
+    order_map = {w: idx for idx, w in enumerate(_BENCHMARK_WORKLOAD_ORDER)}
+    aligned = (
+        stl_raw.join(fast_raw, on="workload", how="inner")
+        .with_columns(
+            pl.col("workload").replace_strict(order_map, default=999).alias("_order")
+        )
+        .sort("_order", "workload")
+        .drop("_order")
+    )
+    workloads = aligned["workload"].to_list()
 
     fig = make_subplots(
         rows=1,
@@ -454,7 +550,7 @@ def build_benchmarks_figure(bench_df: pl.DataFrame) -> go.Figure:
     fig.add_trace(
         go.Bar(
             x=workloads,
-            y=stl["throughput_mops"].to_list(),
+            y=aligned["stl_mops"].to_list(),
             name="STL Throughput (M/s)",
             marker_color="#64748b",
         ),
@@ -465,7 +561,7 @@ def build_benchmarks_figure(bench_df: pl.DataFrame) -> go.Figure:
     fig.add_trace(
         go.Bar(
             x=workloads,
-            y=fast["throughput_mops"].to_list(),
+            y=aligned["fast_mops"].to_list(),
             name="FlatOrderBook Throughput (M/s)",
             marker_color="#22d3ee",
         ),
@@ -476,10 +572,10 @@ def build_benchmarks_figure(bench_df: pl.DataFrame) -> go.Figure:
     fig.add_trace(
         go.Scatter(
             x=workloads,
-            y=fast["speedup"].to_list(),
+            y=aligned["speedup"].to_list(),
             name="Speedup (x)",
             mode="lines+markers+text",
-            text=[f"{val:.2f}x" for val in fast["speedup"].to_list()],
+            text=[f"{val:.2f}x" for val in aligned["speedup"].to_list()],
             textposition="top center",
             line=dict(color="#facc15", width=2.5),
         ),
@@ -489,14 +585,25 @@ def build_benchmarks_figure(bench_df: pl.DataFrame) -> go.Figure:
     )
 
     fig.add_trace(
-        go.Bar(x=workloads, y=stl["P50_ns"].to_list(), name="STL P50 (ns)", marker_color="#94a3b8"),
+        go.Bar(x=workloads, y=aligned["stl_p50"].to_list(), name="STL P50 (ns)", marker_color="#94a3b8"),
         row=1,
         col=2,
     )
     fig.add_trace(
         go.Bar(
             x=workloads,
-            y=fast["P50_ns"].to_list(),
+            y=aligned["stl_p99"].to_list(),
+            name="STL P99 (ns)",
+            marker_color="#64748b",
+            opacity=0.8,
+        ),
+        row=1,
+        col=2,
+    )
+    fig.add_trace(
+        go.Bar(
+            x=workloads,
+            y=aligned["fast_p50"].to_list(),
             name="FlatOrderBook P50 (ns)",
             marker_color="#10b981",
         ),
@@ -506,7 +613,7 @@ def build_benchmarks_figure(bench_df: pl.DataFrame) -> go.Figure:
     fig.add_trace(
         go.Bar(
             x=workloads,
-            y=fast["P99_ns"].to_list(),
+            y=aligned["fast_p99"].to_list(),
             name="FlatOrderBook P99 (ns)",
             marker_color="#fb923c",
         ),
@@ -551,6 +658,16 @@ def _cached_live_simulation(
             "inst_slice": inst_slice,
         }
     )
+
+
+@st.cache_data(show_spinner=False)
+def _load_cached_sweeps(data_dir_str: str) -> pl.DataFrame:
+    return MartingaleDataPipeline(data_dir=Path(data_dir_str)).load_experiment_sweeps()
+
+
+@st.cache_data(show_spinner=False)
+def _load_cached_benchmarks(data_dir_str: str) -> pl.DataFrame:
+    return MartingaleDataPipeline(data_dir=Path(data_dir_str)).load_benchmarks()
 
 
 def render_app() -> None:
@@ -636,40 +753,40 @@ def render_app() -> None:
         else:
             row = summary_df.row(0, named=True)
             k1, k2, k3, k4 = st.columns(4)
-            k1.metric(
+            _render_kpi_card(
+                k1,
                 "Mean Spread",
                 f"{row['mean_spread_bps']:.2f} bps",
-                delta=f"RVol {row['realized_volatility_bps']:.2f} bps",
-                delta_color="off",
+                f"RVol {row['realized_volatility_bps']:.2f} bps",
             )
-            k2.metric(
+            _render_kpi_card(
+                k2,
                 "Session VWAP",
                 f"{row['vwap']:,.2f}",
-                delta="Trade-weighted mid",
-                delta_color="off",
+                "Trade-weighted mid",
             )
-            k3.metric(
+            _render_kpi_card(
+                k3,
                 "Order Flow",
                 f"{int(row['trade_count']):,} trades",
-                delta=f"{int(row['total_volume']):,} vol",
-                delta_color="off",
+                f"{int(row['total_volume']):,} vol",
             )
             if int(row["inst_executed_qty"]) > 0:
-                k4.metric(
+                _render_kpi_card(
+                    k4,
                     "Inst. Slippage",
                     f"{row['inst_slippage_bps']:.2f} bps",
-                    delta=(
+                    (
                         f"Perm {row['inst_permanent_impact_bps']:.1f} · "
                         f"Temp {row['inst_temporary_impact_bps']:.1f} bps"
                     ),
-                    delta_color="off",
                 )
             else:
-                k4.metric(
+                _render_kpi_card(
+                    k4,
                     "Inst. Slippage",
                     "Disabled" if int(inst_qty) == 0 else "0 fills",
-                    delta="Institutional order",
-                    delta_color="off",
+                    "Institutional order",
                 )
 
             st.plotly_chart(
@@ -691,12 +808,10 @@ def render_app() -> None:
                 st.dataframe(summary_df.to_pandas(), use_container_width=True)
                 st.dataframe(trades_df.head(50).to_pandas(), use_container_width=True)
 
-    prebaked_pipeline = MartingaleDataPipeline(data_dir=DEFAULT_DATA_DIR)
-
     with tab_sweeps:
         sweeps_path = DEFAULT_DATA_DIR / "experiment_sweeps.csv"
         if sweeps_path.exists():
-            sweeps_df = prebaked_pipeline.load_experiment_sweeps()
+            sweeps_df = _load_cached_sweeps(str(DEFAULT_DATA_DIR))
             fig_inst, fig_spread, fig_mom = build_sweeps_figures(sweeps_df)
             st.plotly_chart(fig_inst, theme=None, use_container_width=True)
             c1, c2 = st.columns(2)
@@ -711,7 +826,7 @@ def render_app() -> None:
     with tab_bench:
         bench_path = DEFAULT_DATA_DIR / "benchmarks.json"
         if bench_path.exists():
-            bench_df = prebaked_pipeline.load_benchmarks()
+            bench_df = _load_cached_benchmarks(str(DEFAULT_DATA_DIR))
             st.plotly_chart(
                 build_benchmarks_figure(bench_df), theme=None, use_container_width=True
             )

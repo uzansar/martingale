@@ -7,8 +7,42 @@ from pathlib import Path
 
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
+import polars as pl
 
-from data_pipeline import MartingaleDataPipeline
+try:
+    from python.data_pipeline import MartingaleDataPipeline
+except ModuleNotFoundError:
+    from data_pipeline import MartingaleDataPipeline
+
+
+_WORKLOAD_ORDER = [
+    "AddAndCancel",
+    "RestingLimitOrders",
+    "CrossingLimitOrders",
+    "MixedWorkload_10k",
+]
+
+
+def _align_benchmark_variants(bench_df: pl.DataFrame) -> pl.DataFrame:
+    """Joins STL Baseline and FlatOrderBook + ObjectPool rows by workload."""
+    stl = bench_df.filter(pl.col("variant") == "STL Baseline").select(
+        pl.col("workload"),
+        pl.col("throughput_mops").alias("stl_mops"),
+        pl.col("P50_ns").alias("stl_p50"),
+        pl.col("P99_ns").alias("stl_p99"),
+    )
+    fast = bench_df.filter(pl.col("variant") == "FlatOrderBook + ObjectPool").select(
+        pl.col("workload"),
+        pl.col("throughput_mops").alias("fast_mops"),
+        pl.col("P50_ns").alias("fast_p50"),
+        pl.col("P99_ns").alias("fast_p99"),
+        pl.col("speedup"),
+    )
+    joined = stl.join(fast, on="workload", how="inner")
+    order_map = {w: idx for idx, w in enumerate(_WORKLOAD_ORDER)}
+    return joined.with_columns(
+        pl.col("workload").replace_strict(order_map, default=999).alias("_order")
+    ).sort("_order", "workload").drop("_order")
 
 
 def create_dashboard_figure(pipeline: MartingaleDataPipeline) -> go.Figure:
@@ -226,14 +260,13 @@ def create_dashboard_figure(pipeline: MartingaleDataPipeline) -> go.Figure:
     )
 
     # Panel 6: STL Baseline vs FlatOrderBook + ObjectPool Latency & Speedup
-    stl_df = bench_df.filter(bench_df["variant"] == "STL Baseline")
-    fast_df = bench_df.filter(bench_df["variant"] == "FlatOrderBook + ObjectPool")
-    workloads = stl_df["workload"].to_list()
+    aligned_bench = _align_benchmark_variants(bench_df)
+    workloads = aligned_bench["workload"].to_list()
 
     fig.add_trace(
         go.Bar(
             x=workloads,
-            y=stl_df["P50_ns"].to_list(),
+            y=aligned_bench["stl_p50"].to_list(),
             name="STL P50 (ns)",
             marker_color="#78909c",
         ),
@@ -244,7 +277,19 @@ def create_dashboard_figure(pipeline: MartingaleDataPipeline) -> go.Figure:
     fig.add_trace(
         go.Bar(
             x=workloads,
-            y=fast_df["P50_ns"].to_list(),
+            y=aligned_bench["stl_p99"].to_list(),
+            name="STL P99 (ns)",
+            marker_color="#546e7a",
+            opacity=0.75,
+        ),
+        row=3,
+        col=2,
+        secondary_y=False,
+    )
+    fig.add_trace(
+        go.Bar(
+            x=workloads,
+            y=aligned_bench["fast_p50"].to_list(),
             name="FlatOrderBook P50 (ns)",
             marker_color="#26c6da",
         ),
@@ -255,7 +300,7 @@ def create_dashboard_figure(pipeline: MartingaleDataPipeline) -> go.Figure:
     fig.add_trace(
         go.Bar(
             x=workloads,
-            y=fast_df["P99_ns"].to_list(),
+            y=aligned_bench["fast_p99"].to_list(),
             name="FlatOrderBook P99 (ns)",
             marker_color="#00acc1",
             opacity=0.65,
@@ -267,10 +312,10 @@ def create_dashboard_figure(pipeline: MartingaleDataPipeline) -> go.Figure:
     fig.add_trace(
         go.Scatter(
             x=workloads,
-            y=fast_df["speedup"].to_list(),
+            y=aligned_bench["speedup"].to_list(),
             name="Throughput Speedup (x)",
             mode="lines+markers+text",
-            text=[f"{val:.2f}x" for val in fast_df["speedup"].to_list()],
+            text=[f"{val:.2f}x" for val in aligned_bench["speedup"].to_list()],
             textposition="top center",
             line=dict(color="#ffd54f", width=2.5),
         ),
@@ -320,9 +365,8 @@ def export_dashboard_html(data_dir: Path, output_path: Path) -> Path:
     fig.write_html(str(output_path), include_plotlyjs="cdn")
 
     sweeps = pipeline.load_experiment_sweeps()
-    bench = pipeline.load_benchmarks().filter(
-        pipeline.load_benchmarks()["variant"] == "FlatOrderBook + ObjectPool"
-    )
+    all_bench = pipeline.load_benchmarks()
+    bench = all_bench.filter(pl.col("variant") == "FlatOrderBook + ObjectPool")
     print(f"Exported dashboard HTML -> {output_path}")
     print("\n--- Polars Experiment Summary Rows ---")
     print(sweeps.select(["experiment", "sweep_value", "mean_spread_bps", "realized_volatility_bps", "inst_slippage_bps"]))

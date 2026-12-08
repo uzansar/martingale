@@ -146,3 +146,120 @@ def test_streamlit_app_figure_builders_and_single_run_subprocess(
     assert live_trades.height > 20
     assert live_l2.height == 5
     assert live_summary.height == 1
+
+
+def test_pipeline_handles_empty_and_all_null_csvs_and_empty_benchmarks(tmp_path: Path) -> None:
+    (tmp_path / "sim_steps.csv").write_text(
+        "step_index,timestamp_ns,reference_mid_price,best_bid,best_bid_qty,"
+        "best_ask,best_ask_qty,mid_price,spread_ticks,l1_obi,trade_count,step_volume\n"
+        "0,1000000,10000,,0,,0,,,0.0,0,0\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "sim_trades.csv").write_text(
+        "trade_id,sequence_number,timestamp_ns,instrument_id,price,quantity,"
+        "aggressor_side,buyer_order_id,seller_order_id\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "sim_l2_depth.csv").write_text(
+        "md_sequence,timestamp_ns,instrument_id,side,level,price,quantity,order_count\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "experiment_sweeps.csv").write_text(
+        "experiment,sweep_param,sweep_value,num_steps,trade_count,total_volume,"
+        "mean_spread_ticks,mean_spread_bps,mean_l1_imbalance,mean_top3_imbalance,"
+        "vwap,realized_volatility_bps,trades_per_second,volume_per_second,"
+        "order_flow_imbalance,inst_executed_qty,inst_slippage_bps,"
+        "inst_permanent_impact_bps,inst_temporary_impact_bps\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "benchmarks.json").write_text('{"benchmarks": []}', encoding="utf-8")
+
+    p = MartingaleDataPipeline(data_dir=tmp_path)
+    steps = p.load_steps()
+    assert steps.height == 1
+    assert steps["spread_bps"].null_count() == 1
+    assert p.load_trades().is_empty()
+    assert p.load_l2_depth().is_empty()
+    assert p.summarize_l2_depth_profile().is_empty()
+    assert p.load_experiment_sweeps().is_empty()
+    bench = p.load_benchmarks()
+    assert bench.is_empty()
+    assert "speedup" in bench.columns
+
+    # Explicit total_snapshots denominator accounts for empty-book snapshots
+    l2_nonempty = pl.DataFrame(
+        {
+            "md_sequence": [1, 1],
+            "timestamp_ns": [1_000_000, 1_000_000],
+            "instrument_id": [1, 1],
+            "side": ["BUY", "SELL"],
+            "level": [0, 0],
+            "price": [9999.0, 10001.0],
+            "quantity": [100, 100],
+            "order_count": [1, 1],
+            "time_ms": [1.0, 1.0],
+        }
+    )
+    profile = p.summarize_l2_depth_profile(l2_df=l2_nonempty, total_snapshots=4)
+    assert profile["mean_bid_qty"].item() == pytest.approx(25.0)
+    assert profile["mean_ask_qty"].item() == pytest.approx(25.0)
+
+
+def test_benchmark_figures_align_shuffled_workloads_and_include_stl_p99(tmp_path: Path) -> None:
+    import json
+
+    # Copy baseline CSVs and write a shuffled benchmarks.json where FlatOrderBook rows are reversed
+    for name in ("sim_steps.csv", "sim_trades.csv", "sim_l2_depth.csv", "experiment_sweeps.csv"):
+        (tmp_path / name).write_text((DATA_DIR / name).read_text(encoding="utf-8"), encoding="utf-8")
+
+    shuffled_benchmarks = {
+        "benchmarks": [
+            {"name": "BM_OrderBook_AddAndCancel", "iterations": 1, "items_per_second": 20e6, "P50_ns": 50.0, "P99_ns": 90.0},
+            {"name": "BM_FastMatchingEngine_MixedWorkload_10k", "iterations": 1, "items_per_second": 12e6, "P50_ns": 70.0, "P99_ns": 120.0},
+            {"name": "BM_MatchingEngine_RestingLimitOrders", "iterations": 1, "items_per_second": 10e6, "P50_ns": 80.0, "P99_ns": 140.0},
+            {"name": "BM_FastMatchingEngine_CrossingLimitOrders", "iterations": 1, "items_per_second": 24e6, "P50_ns": 35.0, "P99_ns": 65.0},
+            {"name": "BM_MatchingEngine_CrossingLimitOrders", "iterations": 1, "items_per_second": 12e6, "P50_ns": 75.0, "P99_ns": 130.0},
+            {"name": "BM_FastMatchingEngine_RestingLimitOrders", "iterations": 1, "items_per_second": 20e6, "P50_ns": 40.0, "P99_ns": 70.0},
+            {"name": "BM_MatchingEngine_MixedWorkload_10k", "iterations": 1, "items_per_second": 8e6, "P50_ns": 110.0, "P99_ns": 190.0},
+            {"name": "BM_FlatOrderBook_AddAndCancel", "iterations": 1, "items_per_second": 80e6, "P50_ns": 25.0, "P99_ns": 40.0},
+        ]
+    }
+    (tmp_path / "benchmarks.json").write_text(json.dumps(shuffled_benchmarks), encoding="utf-8")
+
+    p = MartingaleDataPipeline(data_dir=tmp_path)
+    bench_df = p.load_benchmarks()
+
+    app_fig = build_benchmarks_figure(bench_df)
+    app_traces = {t.name: t for t in app_fig.data}
+    assert "STL P99 (ns)" in app_traces
+    assert list(app_traces["FlatOrderBook P50 (ns)"].x) == [
+        "AddAndCancel",
+        "RestingLimitOrders",
+        "CrossingLimitOrders",
+        "MixedWorkload_10k",
+    ]
+    assert list(app_traces["FlatOrderBook P50 (ns)"].y) == [25.0, 40.0, 35.0, 70.0]
+    assert list(app_traces["STL P99 (ns)"].y) == [90.0, 140.0, 130.0, 190.0]
+
+    dash_fig = create_dashboard_figure(p)
+    dash_traces = {t.name: t for t in dash_fig.data}
+    assert "STL P99 (ns)" in dash_traces
+    assert list(dash_traces["FlatOrderBook P50 (ns)"].y) == [25.0, 40.0, 35.0, 70.0]
+
+
+def test_resolve_engine_command_wraps_wsl_env_bin_and_package_imports(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import os
+    import python.app as pkg_app
+    import python.dashboard as pkg_dashboard
+    import python.data_pipeline as pkg_pipeline
+
+    assert pkg_app.MartingaleDataPipeline is pkg_pipeline.MartingaleDataPipeline
+    assert pkg_dashboard.MartingaleDataPipeline is pkg_pipeline.MartingaleDataPipeline
+
+    monkeypatch.setenv("MARTINGALE_EXPERIMENTS_BIN", "/mnt/c/tmp/martingale_experiments")
+    if os.name == "nt":
+        cmd, use_wsl = pkg_app.resolve_engine_command()
+        assert cmd == ["wsl", "-e", "/mnt/c/tmp/martingale_experiments"]
+        assert use_wsl is True
